@@ -51,19 +51,34 @@ class Live:
         for game in sorted(games.values(), key=lambda item: item["number"]):
             rich = detailed.get(game["id"], {})
             state = self.db.round_state(game["id"])
-            winner = rich.get("winner") or game.get("winner")
-            winner = ids.index(winner) if winner and winner in ids else state.get("winner")
-            finished = rich.get("finished") or game.get("finished") or state.get("finished", False)
-            official = rich.get("scores") or game.get("scores")
+            sources = (rich, game, state)
+            completed = [source for source in sources if source.get("finished")]
+            finished = bool(completed)
+            winners = [source.get("winner") for source in completed]
+            winner = next((ids.index(value) if value in ids else value
+                           for value in winners if value in ids or value in (0, 1)), None)
+            if finished:
+                scores = next((score for source in completed if (score := source.get("scores"))
+                               and score[0] != score[1]
+                               and (winner is None or score[winner] > score[1 - winner])), None)
+                if scores and winner is None:
+                    winner = int(scores[1] > scores[0])
+            else:
+                scores = state.get("scores") or rich.get("scores") or game.get("scores")
             result.append({
                 "number": game["number"], "name": rich.get("name") or game.get("name") or state.get("name"),
                 "winner": winner, "finished": finished,
-                "scores": (official or state.get("scores")) if finished else (state.get("scores") or official),
-                "live": bool(state.get("scores")) and not finished,
+                "scores": scores,
+                "live": bool(scores) and not finished,
                 "series": state.get("series"),
                 "updated": state.get("updated", 0),
             })
         return result
+
+    def missing_final_scores(self, match, maps):
+        finished = [game for game in maps if game["finished"]]
+        return (len(finished) < sum(match.get("scores") or [])
+                or any(game["scores"] is None for game in finished))
 
     def series_score(self, match, maps=None):
         if maps is None:
@@ -146,6 +161,8 @@ class Live:
             last = scores
 
     def summaries(self, match):
+        if self.db.get_meta("final:" + match["id"]):
+            return
         series = [0, 0]
         finished = []
         for number, game in enumerate(match["games"], 1):
@@ -176,7 +193,7 @@ class Live:
             self.db.save_round_state(game["id"], {**state, "backfilled": True})
         self.summaries(match)
 
-    def cito_snapshot(self, match, snapshot):
+    def cito_snapshot(self, match, snapshot, *, publish=True):
         teams = cito_teams(snapshot)
         names = [normalized(team["name"]) for team in match["teams"]]
         if set(names) != {normalized(label) for _, label in teams} or len(set(names)) != 2:
@@ -191,6 +208,10 @@ class Live:
             game = games.setdefault(number, {"id": f'cito:{match["id"]}:{number}', "number": number, "name": ""})
             state = self.db.round_state(game["id"])
             label = name(item.get("mapName"), game["name"] or f"Карта {number}")
+            advertised = [item.get("team1Score"), item.get("team2Score")]
+            completed = item.get("status") in ("completed", "finished")
+            if not publish and not completed:
+                continue
             state["name"] = label
             state["updated"] = int(time.time())
             game["name"] = label
@@ -206,7 +227,7 @@ class Live:
                 count += 1
                 scores[winner] += 1
                 happened = timestamp(row.get("endedAt"))
-                if happened or (previous_count is not None and sequence > previous_count):
+                if publish and (happened or (previous_count is not None and sequence > previous_count)):
                     self.round(
                         match, game, state, sequence, scores, winner,
                         {"bomb_defused": "defused", "bomb_exploded": "exploded",
@@ -214,15 +235,15 @@ class Live:
                         happened=happened, source="Cito",
                     )
             state["cito_count"] = max(previous_count or 0, count)
-            advertised = [item.get("team1Score"), item.get("team2Score")]
             if all(type(score) is int and score >= 0 for score in advertised):
                 scores = [advertised[order.index(0)], advertised[order.index(1)]]
-                if not state.get("finished") or item.get("status") in ("completed", "finished"):
+                if not state.get("finished") or (completed and scores[0] != scores[1]):
                     state["scores"] = scores
-                if item.get("status") in ("completed", "finished") and scores[0] != scores[1]:
+                if completed and scores[0] != scores[1]:
                     state.update(finished=True, winner=int(scores[1] > scores[0]), backfilled=True)
             self.db.save_round_state(game["id"], state)
-        self.summaries({**match, "games": sorted(games.values(), key=lambda game: game["number"])})
+        if publish:
+            self.summaries({**match, "games": sorted(games.values(), key=lambda game: game["number"])})
 
     async def watch(self, match_id, url):
         try:
@@ -264,13 +285,16 @@ class Live:
             game = panda_game(raw, team_ids=ids)
             saved = games.get(game["id"])
             scores = game["scores"]
-            if not saved or game["winner"] not in ids or scores is None:
+            if not saved or not game["finished"] or game["winner"] not in ids or scores is None:
+                continue
+            winner = ids.index(game["winner"])
+            if scores[winner] <= scores[1 - winner]:
                 continue
             state = self.db.round_state(game["id"])
             if state.get("finished") and not state.get("gap"):
                 continue
             state.update(name=game["name"] or saved["name"] or f'Карта {saved["number"]}',
-                         finished=True, scores=scores, winner=ids.index(game["winner"]))
+                         finished=True, scores=scores, winner=winner)
             self.db.save_round_state(game["id"], state)
             await self.complete(match, saved, state, force_backfill=True)
         self.summaries(match)

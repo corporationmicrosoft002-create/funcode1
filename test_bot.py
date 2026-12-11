@@ -233,6 +233,30 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent[-1][0], 1999)
         self.assertIn("13:0", sent[-1][1])
 
+    async def test_finished_map_hides_stale_round_score_until_cito_archive_confirms_it(self):
+        self.bot.db.save_round_state("100", {"name": "Mirage", "scores": [7, 6]})
+        self.assertTrue(self.bot.live.map_states(self.match)[0]["live"])
+        raw = fixture(iso(self.stamp), "finished")
+        raw["games"][0].update(status="finished", winner={"id": 10})
+        raw["results"] = [{"team_id": 10, "score": 1}, {"team_id": 20, "score": 0}]
+        match = {**parse_panda(raw), "cito_id": "cs2-match-1234"}
+        text = await self.bot.map_overview(match, "UTC")
+        self.assertNotIn("7:6", text)
+        self.assertIn("финальный счёт уточняется", text)
+        self.assertIn("победа Northstar", text)
+
+        self.bot.feeds.cito_key = "test"
+        self.bot.db.set_meta("final:" + match["id"], "1")
+        stale = {"mapNumber": 1, "mapName": "Mirage", "status": "live", "team1Score": 7, "team2Score": 6}
+        self.bot.feeds.cito = AsyncMock(side_effect=[{
+            "teams": {"team1Id": "n", "team1Name": "Northstar", "team2Id": "r", "team2Name": "Redline"},
+            "status": "completed", "mapRounds": [stale],
+        }, [{**stale, "status": "completed", "team1Score": 13, "team2Score": 8}]])
+        text = await self.bot.map_overview(match, "UTC")
+        self.assertIn("Mirage · <b>13:8</b> · победа Northstar", text)
+        self.assertEqual(self.bot.feeds.cito.await_args.args, ("/matches/cs2-match-1234/maps",))
+        self.assertEqual(self.bot.db.run("SELECT position FROM events").fetchall(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

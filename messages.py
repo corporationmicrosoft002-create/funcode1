@@ -30,6 +30,8 @@ def map_lines(match, maps, *, include_planned=False):
         if not (game["finished"] or game["live"] or include_planned and game["name"]):
             continue
         detail = f'<b>{versus(game["scores"])}</b>' if game["scores"] else ""
+        if game["finished"] and not detail:
+            detail = "финальный счёт уточняется"
         if game["finished"] and game["winner"] is not None:
             detail = " · ".join(filter(None, (detail, "победа " + escape(match["teams"][game["winner"]]["name"]))))
         if game["live"]:

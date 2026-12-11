@@ -418,6 +418,9 @@ class Bot:
     async def map_overview(self, match, zone):
         details = await self.panda_map_details(match) if match["status"] in ("live", "finished") else []
         states = self.live.map_states(match, details)
+        if (match["status"] == "finished" and self.live.missing_final_scores(match, states)
+                and await self.fetch_cito_maps(match, publish=False)):
+            states = self.live.map_states(match, details)
         scores = self.live.series_score(match, states)
         lines = [f"🗺 <b>{title(match)}</b>"]
         if scores is not None and match["status"] in ("live", "finished"):
@@ -894,6 +897,44 @@ class Bot:
                     if not await self.deliver(chat, f"event:{match_id}:{position}", text):
                         break
 
+    async def fetch_cito_maps(self, match, *, publish):
+        cito_id = match.get("cito_id", "")
+        stamp = now()
+        if (not self.feeds.cito_key or not re.fullmatch(r"cs2-match-\d+", cito_id)
+                or not publish and self.cito_after > stamp + 60):
+            return False
+        attempt = "cito_final_attempt:" + match["id"]
+        if not publish and stamp - int(self.db.get_meta(attempt) or 0) < 60:
+            return False
+        if match["status"] == "finished":
+            self.db.set_meta(attempt, stamp)
+        try:
+            snapshot = await self.feeds.cito("/live/" + cito_id, include="rounds")
+            if not snapshot:
+                return False
+            maps = {row["mapNumber"]: row for row in snapshot.get("mapRounds") or []
+                    if "mapNumber" in row}
+            if match["status"] == "finished" and (
+                sum(row.get("status") in ("completed", "finished") for row in maps.values())
+                < sum(match.get("scores") or [])
+                or any(row.get("status") == "live" for row in maps.values())
+            ):
+                archived = await self.feeds.cito("/matches/" + cito_id + "/maps")
+                for row in archived or []:
+                    number = row.get("mapNumber")
+                    if number and row.get("status") in ("completed", "finished"):
+                        maps[number] = {**maps.get(number, {}), **row}
+        except ApiError as exc:
+            LOG.info("Карты %s (Cito): %s", match["id"], exc)
+            if exc.status in (401, 403, 429):
+                self.cito_after = stamp + max(exc.retry_after, 300)
+            return False
+        if not maps:
+            return False
+        self.live.cito_snapshot(match, {**snapshot, "mapRounds": list(maps.values())},
+                                publish=publish and not self.db.get_meta("final:" + match["id"]))
+        return True
+
     async def cito_cycle(self, matches):
         stamp = now()
         if not self.feeds.cito_key or not matches or self.cito_after > stamp:
@@ -915,17 +956,10 @@ class Bot:
                 match["cito_id"] = cito_id
                 match["sources"]["Cito"] = "https://citoapi.com/cs2-api/"
                 self.db.save_match(match)
-            try:
-                snapshot = await self.feeds.cito("/live/" + cito_id, include="rounds")
-            except ApiError as exc:
-                LOG.info("Раунды %s (Cito): %s", match["id"], exc)
-                if exc.status in (401, 403, 429):
-                    self.cito_after = stamp + max(exc.retry_after, 300)
-                    break
-                continue
-            if snapshot and snapshot.get("mapRounds"):
-                self.live.cito_snapshot(match, snapshot)
+            if await self.fetch_cito_maps(match, publish=True):
                 self.cito_watching.add(match["id"])
+            if self.cito_after > stamp + 60:
+                break
 
     async def live_cycle(self):
         stamp = now()
@@ -935,7 +969,7 @@ class Bot:
                 if not task.cancelled():
                     task.exception()
                 del self.watches[match_id]
-        matches = []
+        matches, cito_recovery = [], []
         for match in self.matches(1):
             match_id = match["id"]
             if not match_id.startswith("p") or not all(team["id"] for team in match["teams"]):
@@ -943,12 +977,19 @@ class Bot:
             follows = self.channel_follows(match) or self.db.run(
                 "SELECT 1 FROM subscriptions WHERE kind='rounds' AND subject=? LIMIT 1", match_id
             ).fetchone()
-            if follows and not self.db.get_meta("final:" + match_id) and (
+            if not follows:
+                continue
+            if self.db.get_meta("final:" + match_id):
+                ended = match.get("ends") or match.get("provider_updated") or 0
+                if (match["status"] == "finished" and match.get("cito_id") and stamp - ended <= 600
+                        and self.live.missing_final_scores(match, self.live.map_states(match))):
+                    cito_recovery.append(match)
+            elif (
                 match["status"] in ("live", "finished")
                 or match["status"] == "scheduled" and stamp - 4 * 3600 <= match["starts"] <= stamp + 900
             ):
                 matches.append(match)
-        await self.cito_cycle(matches)
+        await self.cito_cycle(matches + cito_recovery)
         if any(match["status"] == "live" for match in matches) and self.panda_live_after <= stamp:
             try:
                 self.panda_streams = await self.feeds.frame_endpoints()
