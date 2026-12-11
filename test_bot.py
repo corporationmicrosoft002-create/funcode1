@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from bot import Bot, COMMANDS, iso, receive_webhook
 from feeds import ApiError, Feeds, parse_panda, parse_tournament
+from live import cito_match
 from messages import day_window
 
 
@@ -154,6 +155,38 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         ranks = await Feeds(session, None, None).valve_rankings(date(2026, 12, 11))
         self.assertEqual(ranks, {"vitality": 3})
         self.assertIn("standings_global_2026_12_07.md", session.text.await_args.args[1])
+
+    async def test_pandascore_uses_only_discovered_frames_endpoints(self):
+        feeds = Feeds(None, "test", None)
+        feeds.panda = AsyncMock(return_value=[{"endpoints": [
+            {"match_id": 42, "type": "frames", "open": True, "url": "wss://live.pandascore.co/matches/42"},
+            {"match_id": 43, "type": "events", "open": True, "url": "wss://live.pandascore.co/matches/43/events"},
+            {"match_id": 44, "type": "frames", "open": True, "url": "wss://unrelated.example/matches/44"},
+            {"match_id": 45, "type": "frames", "open": False, "url": "wss://live.pandascore.co/matches/45"},
+        ]}])
+        self.assertEqual(await feeds.frame_endpoints(), {"p42": "wss://live.pandascore.co/matches/42"})
+
+    async def test_cito_snapshot_counts_rounds_in_pandascore_team_order(self):
+        row = {"id": "cs2-match-1234", "startsAt": iso(self.stamp), "teams": {
+            "team1Id": "r", "team1Name": "Redline", "team2Id": "n", "team2Name": "Northstar",
+        }}
+        self.assertEqual(cito_match([row], self.match), row["id"])
+        self.assertIsNone(cito_match([row, {**row, "id": "cs2-match-1235"}], self.match))
+        row["mapRounds"] = [{
+            "mapNumber": 1, "mapName": "Mirage", "status": "completed", "team1Score": 0, "team2Score": 13,
+            "rounds": [
+                {"round": number, "winnerTeamId": "n", "endedAt": iso(self.stamp + number),
+                 "winReason": "bomb_defused"} for number in range(1, 14)
+            ],
+        }]
+        self.bot.live.cito_snapshot(self.match, row)
+        self.bot.live.cito_snapshot(self.match, row)
+        sent = self.bot.db.run("SELECT position, text FROM events ORDER BY position").fetchall()
+        self.assertEqual(len(sent), 14)
+        self.assertIn("Бомба обезврежена", sent[0][1])
+        self.assertIn("Cito", sent[0][1])
+        self.assertEqual(sent[-1][0], 1999)
+        self.assertIn("13:0", sent[-1][1])
 
 
 if __name__ == "__main__":

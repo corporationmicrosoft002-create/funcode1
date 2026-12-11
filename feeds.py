@@ -1,13 +1,14 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import re
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
 
 
 PANDA = "https://api.pandascore.co"
 GG = "https://ggscore.net/api/v2"
+CITO = "https://api.citoapi.com/api/v1/cs2"
 SIDES = ("counter_terrorists", "terrorists")
 STATUS = {"not_started": "scheduled", "upcoming": "scheduled", "running": "live",
           "finished": "finished", "canceled": "cancelled", "cancelled": "cancelled",
@@ -26,28 +27,36 @@ class HttpClient:
     def __init__(self):
         self.limit = asyncio.Semaphore(5)
 
-    async def request(self, service, url, *, payload=None, params=None, headers=None, timeout=20):
+    async def request(self, service, url, *, payload=None, params=None, headers=None, timeout=20,
+                      conditional=False):
         headers = {"Accept": "application/json", "User-Agent": "CS2-Telegram-Bot/1.0", **(headers or {})}
         method = "GET" if payload is None else "POST"
         async with self.limit:
-            return await asyncio.to_thread(self._fetch, service, method, url, payload, params, headers, timeout)
+            return await asyncio.to_thread(self._fetch, service, method, url, payload, params, headers,
+                                           timeout, False, conditional)
 
     async def text(self, service, url):
         async with self.limit:
             return await asyncio.to_thread(self._fetch, service, "GET", url, None, None, {}, 12, True)
 
     @staticmethod
-    def _fetch(service, method, url, payload, params, headers, timeout, plain=False):
+    def _fetch(service, method, url, payload, params, headers, timeout, plain=False, conditional=False):
         try:
             with requests.request(method, url, json=payload, params=params, headers=headers, timeout=timeout) as response:
+                if conditional and response.status_code == 304:
+                    return None, response.headers.get("ETag")
                 if response.status_code >= 400:
                     retry = 0
+                    if value := response.headers.get("Retry-After"):
+                        retry = int(value) if value.isdigit() else 0
                     if service == "Telegram" and response.status_code == 429:
                         try:
-                            retry = response.json().get("parameters", {}).get("retry_after", 0)
+                            retry = response.json().get("parameters", {}).get("retry_after", retry)
                         except ValueError:
                             pass
                     raise ApiError(service, response.status_code, retry)
+                if conditional:
+                    return response.json(), response.headers.get("ETag")
                 return response.content.decode("utf-8") if plain else response.json()
         except (requests.RequestException, ValueError):
             raise ApiError(service, 0) from None
@@ -127,7 +136,7 @@ def parse_panda(raw):
              for index, game in enumerate(raw.get("games", []), 1) if game.get("id")]
     games.sort(key=lambda game: game["number"])
     return {
-        "id": "p" + str(raw["id"]), "starts": starts, "teams": [
+        "id": "p" + str(raw["id"]), "starts": starts, "ends": timestamp(raw.get("end_at")), "teams": [
             {"id": key, "name": name(team, "Команда" if key else "Соперник уточняется")}
             for key, team in zip(ids, teams)
         ],
@@ -161,10 +170,12 @@ def parse_gg(raw):
 
 
 class Feeds:
-    def __init__(self, session, panda_key, gg_key):
+    def __init__(self, session, panda_key, gg_key, cito_key=None):
         self.session = session
         self.panda_key = panda_key
         self.gg_key = gg_key
+        self.cito_key = cito_key
+        self.cito_cache = {}
 
     async def panda(self, path, **params):
         return await self.session.request("PandaScore", PANDA + path, params=params,
@@ -246,11 +257,41 @@ class Feeds:
     async def rounds(self, game_id):
         return await self.panda(f"/csgo/games/{game_id}/rounds", **{"page[size]": 100})
 
-    def frames(self, match_id):
+    async def frame_endpoints(self):
+        rows = await self.panda("/lives")
+        streams = {}
+        for row in rows:
+            for endpoint in row.get("endpoints") or []:
+                url = endpoint.get("url") or ""
+                parsed = urlsplit(url)
+                match = endpoint.get("match_id")
+                if (endpoint.get("type") == "frames" and endpoint.get("open") and match
+                        and parsed.scheme == "wss" and parsed.netloc == "live.pandascore.co"
+                        and not parsed.query and not parsed.fragment):
+                    streams["p" + str(match)] = url
+        return streams
+
+    async def cito(self, path, **params):
+        tag, previous = self.cito_cache.get(path, ("", None))
+        headers = {"x-api-key": self.cito_key}
+        if tag:
+            headers["If-None-Match"] = tag
+        reply, current_tag = await self.session.request("Cito", CITO + path, params=params,
+                                                        headers=headers, timeout=10, conditional=True)
+        if reply is None:
+            return previous
+        if not reply.get("success"):
+            raise ApiError("Cito", 502)
+        if len(self.cito_cache) >= 20 and path not in self.cito_cache:
+            self.cito_cache.pop(next(iter(self.cito_cache)))
+        self.cito_cache[path] = (current_tag, reply["data"])
+        return reply["data"]
+
+    def frames(self, url):
         from websockets.asyncio.client import connect
 
         query = urlencode({"token": self.panda_key})
         return connect(
-            f"wss://live.pandascore.co/matches/{match_id[1:]}/frames?{query}",
+            f"{url}?{query}",
             ping_interval=25, max_size=262144, max_queue=8, compression=None,
         )

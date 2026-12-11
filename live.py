@@ -3,7 +3,7 @@ import json
 import logging
 import time
 
-from feeds import ApiError, SIDES, name, score_for
+from feeds import ApiError, SIDES, name, normalized, score_for, teams_key, timestamp
 from messages import map_message, round_message, title, versus
 
 
@@ -23,14 +23,33 @@ def collect_game(raw):
             "winner": str(winner_id) if winner_id else None}
 
 
+def cito_teams(raw):
+    teams = raw.get("teams") or raw
+    return [(str(teams.get(f"team{number}Id") or ""), name(teams.get(f"team{number}Name")))
+            for number in (1, 2)]
+
+
+def cito_match(rows, match):
+    candidates = []
+    for row in rows:
+        if not row.get("id") or sorted(normalized(label) for _, label in cito_teams(row)) != list(teams_key(match)):
+            continue
+        starts = timestamp(row.get("startsAt"))
+        if starts and abs(starts - match["starts"]) <= 3600:
+            candidates.append(row["id"])
+    return candidates[0] if len(candidates) == 1 else None
+
+
 class Live:
     def __init__(self, db, feeds):
         self.db = db
         self.feeds = feeds
 
-    def round(self, match, game, state, number, scores, winner, outcome=""):
-        self.db.event(match["id"], game["number"] * 1000 + number, int(time.time()),
-                      round_message(match, state["name"], number, scores, winner, outcome))
+    def round(self, match, game, state, number, scores, winner, outcome="", *, happened=None, source=""):
+        text = round_message(match, state["name"], number, scores, winner, outcome)
+        if source:
+            text += f"\nИсточник: {source}"
+        self.db.event(match["id"], game["number"] * 1000 + number, happened or int(time.time()), text)
 
     def frame(self, match, frame):
         frame = frame.get("payload", frame)
@@ -92,7 +111,9 @@ class Live:
     def summaries(self, match):
         series = [0, 0]
         finished = []
-        for game in match["games"]:
+        for number, game in enumerate(match["games"], 1):
+            if game["number"] != number:
+                break
             state = self.db.round_state(game["id"])
             if not state.get("finished"):
                 break
@@ -118,14 +139,61 @@ class Live:
             self.db.save_round_state(game["id"], {**state, "backfilled": True})
         self.summaries(match)
 
-    async def watch(self, match_id):
+    def cito_snapshot(self, match, snapshot):
+        teams = cito_teams(snapshot)
+        names = [normalized(team["name"]) for team in match["teams"]]
+        if set(names) != {normalized(label) for _, label in teams} or len(set(names)) != 2:
+            return
+        order = [names.index(normalized(label)) for _, label in teams]
+        indexed = {key: order[i] for i, (key, _) in enumerate(teams) if key}
+        games = {game["number"]: game for game in match["games"]}
+        for item in snapshot.get("mapRounds") or []:
+            number = item.get("mapNumber")
+            if type(number) is not int or not 1 <= number <= 9:
+                continue
+            game = games.setdefault(number, {"id": f'cito:{match["id"]}:{number}', "number": number, "name": ""})
+            state = self.db.round_state(game["id"])
+            label = name(item.get("mapName"), game["name"] or f"Карта {number}")
+            state["name"] = label
+            game["name"] = label
+            previous_count = state.get("cito_count")
+            scores = [0, 0]
+            count = 0
+            for row in sorted(item.get("rounds") or [], key=lambda row: row.get("round") or 0):
+                sequence = row.get("round")
+                winner = indexed.get(str(row.get("winnerTeamId") or ""))
+                reason = row.get("winReason")
+                if sequence != count + 1 or winner is None:
+                    break
+                count += 1
+                scores[winner] += 1
+                happened = timestamp(row.get("endedAt"))
+                if happened or (previous_count is not None and sequence > previous_count):
+                    self.round(
+                        match, game, state, sequence, scores, winner,
+                        {"bomb_defused": "defused", "bomb_exploded": "exploded",
+                         "time_ran_out": "timeout", "t_killed": "eliminated", "ct_killed": "eliminated"}.get(reason, ""),
+                        happened=happened, source="Cito",
+                    )
+            state["cito_count"] = max(previous_count or 0, count)
+            advertised = [item.get("team1Score"), item.get("team2Score")]
+            if all(type(score) is int and score >= 0 for score in advertised):
+                scores = [advertised[order.index(0)], advertised[order.index(1)]]
+                if not state.get("finished") or item.get("status") in ("completed", "finished"):
+                    state["scores"] = scores
+                if item.get("status") in ("completed", "finished") and scores[0] != scores[1]:
+                    state.update(finished=True, winner=int(scores[1] > scores[0]), backfilled=True)
+            self.db.save_round_state(game["id"], state)
+        self.summaries({**match, "games": sorted(games.values(), key=lambda game: game["number"])})
+
+    async def watch(self, match_id, url):
         try:
             from websockets.exceptions import WebSocketException
         except ImportError:
             LOG.error("Для live-трансляции установи websockets из requirements.txt.")
             return
         try:
-            async with self.feeds.frames(match_id) as socket:
+            async with self.feeds.frames(url) as socket:
                 async for message in socket:
                     if not isinstance(message, str):
                         continue
@@ -136,7 +204,9 @@ class Live:
                         if game:
                             await self.complete(match, game, self.db.round_state(game["id"]))
         except (WebSocketException, OSError, TimeoutError, ValueError) as exc:
-            LOG.info("Поток %s закрыт (%s).", match_id, type(exc).__name__)
+            response = getattr(exc, "response", None)
+            LOG.info("Поток PandaScore %s закрыт (%s%s).", match_id, type(exc).__name__,
+                     f" HTTP {response.status_code}" if response is not None else "")
 
     async def sync_finished(self, match):
         if self.db.get_meta("final:" + match["id"]):

@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from catalog import button, catalog, find_named, match_line, page_items, tier_buttons, tier_matches, tournament_card
 from feeds import ApiError, Feeds, HttpClient, normalized, parse_panda, parse_tournament, score_for, teams_key
-from live import Live, collect_game
+from live import Live, cito_match, collect_game
 from messages import day_window, local_time, preview, status_line, title, versus
 from storage import Database, WorkerAlreadyRunning
 
@@ -98,7 +98,8 @@ class Bot:
                               for item in os.getenv("CHANNEL_TEAMS", "").split(",") if item.strip()}
         self.db = Database(os.getenv("DATABASE_URL"), os.getenv("SQLITE_PATH", "bot.sqlite3"))
         self.tg = Telegram(session, token)
-        self.feeds = Feeds(session, os.getenv("PANDASCORE_TOKEN"), os.getenv("GGSCORE_API_KEY"))
+        self.feeds = Feeds(session, os.getenv("PANDASCORE_TOKEN"), os.getenv("GGSCORE_API_KEY"),
+                           os.getenv("CITO_API_KEY"))
         self.live = Live(self.db, self.feeds)
         self.watches = {}
         self.history = OrderedDict()
@@ -107,6 +108,10 @@ class Bot:
         self.delivery_after = 0
         self.panda_after = 0
         self.gg_after = 0
+        self.panda_live_after = 0
+        self.panda_streams = {}
+        self.cito_after = 0
+        self.cito_watching = set()
         self.logged_panda_sync = False
         self.stages = json.loads(self.db.get_meta("tournament_catalog") or "[]")
         self.ranks = json.loads(self.db.get_meta("valve_ranks") or "{}")
@@ -178,6 +183,9 @@ class Bot:
                         if old and old.get("gg_id"):
                             match.update(gg_id=old["gg_id"], stars=old.get("stars", 0))
                             match["sources"].update(old["sources"])
+                        if old and old.get("cito_id"):
+                            match["cito_id"] = old["cito_id"]
+                            match["sources"]["Cito"] = "https://citoapi.com/cs2-api/"
                         self.db.save_match({**match, "updated": stamp})
                         synced += 1
                         if match["tier"] in tiers:
@@ -548,6 +556,7 @@ class Bot:
             value = self.db.get_meta(key)
             stamp = local_time(int(value), zone).strftime("%d.%m · %H:%M") if value else "ещё нет данных"
             lines.append(f"{label} · {stamp}")
+        lines.append("Раунды Cito · " + ("ключ подключён" if self.feeds.cito_key else "нужен ключ API"))
         await self.tg.send(chat, "\n".join(lines))
 
     async def settings(self, chat):
@@ -701,8 +710,10 @@ class Bot:
         elif command == "/sources":
             await self.tg.send(chat, '📊 <b>Источники</b>\n'
                                      '<a href="https://pandascore.co/">PandaScore</a> · матчи и турниры\n'
+                                     '<a href="https://citoapi.com/cs2-api/">Cito</a> · раунды при подключённом ключе\n'
                                      '<a href="https://github.com/ValveSoftware/counter-strike_regional_standings">'
                                      'Valve Regional Standings</a> · рейтинг команд\n'
+                                     '<a href="https://www.hltv.org/matches">HLTV</a> · смотреть матчи на сайте\n'
                                      'Tier 1 = S. Tier 2 = A и B по PandaScore.')
         elif command in ("/teams", "/team"):
             await self.list_teams(chat, zone, argument)
@@ -808,6 +819,39 @@ class Bot:
                     if not await self.deliver(chat, f"event:{match_id}:{position}", text):
                         break
 
+    async def cito_cycle(self, matches):
+        stamp = now()
+        if not self.feeds.cito_key or not matches or self.cito_after > stamp:
+            return
+        self.cito_after = stamp + 60
+        self.cito_watching.clear()
+        active = [match for match in matches if match["status"] in ("live", "scheduled")]
+        try:
+            listed = await self.feeds.cito("/live", limit=50) if any(not match.get("cito_id") for match in active) else []
+        except ApiError as exc:
+            LOG.warning("Список матчей Cito: %s", exc)
+            self.cito_after = stamp + max(exc.retry_after, 300)
+            listed = []
+        for match in matches[:4]:
+            cito_id = match.get("cito_id") or cito_match(listed or [], match)
+            if not cito_id or not re.fullmatch(r"cs2-match-\d+", cito_id):
+                continue
+            if not match.get("cito_id"):
+                match["cito_id"] = cito_id
+                match["sources"]["Cito"] = "https://citoapi.com/cs2-api/"
+                self.db.save_match(match)
+            try:
+                snapshot = await self.feeds.cito("/live/" + cito_id, include="rounds")
+            except ApiError as exc:
+                LOG.info("Раунды %s (Cito): %s", match["id"], exc)
+                if exc.status in (401, 403, 429):
+                    self.cito_after = stamp + max(exc.retry_after, 300)
+                    break
+                continue
+            if snapshot and snapshot.get("mapRounds"):
+                self.live.cito_snapshot(match, snapshot)
+                self.cito_watching.add(match["id"])
+
     async def live_cycle(self):
         stamp = now()
         for match_id, (until, task) in list(self.watches.items()):
@@ -815,21 +859,49 @@ class Bot:
                 if not task.cancelled():
                     task.exception()
                 del self.watches[match_id]
+        matches = []
         for match in self.matches(1):
             match_id = match["id"]
-            if not match_id.startswith("p"):
+            if not match_id.startswith("p") or not all(team["id"] for team in match["teams"]):
                 continue
             follows = self.channel_follows(match) or self.db.run(
                 "SELECT 1 FROM subscriptions WHERE kind='rounds' AND subject=? LIMIT 1", match_id
             ).fetchone()
-            if match["status"] != "live" or not follows:
+            if follows and not self.db.get_meta("final:" + match_id) and (
+                match["status"] in ("live", "finished")
+                or match["status"] == "scheduled" and stamp - 4 * 3600 <= match["starts"] <= stamp + 900
+            ):
+                matches.append(match)
+        await self.cito_cycle(matches)
+        if any(match["status"] == "live" for match in matches) and self.panda_live_after <= stamp:
+            try:
+                self.panda_streams = await self.feeds.frame_endpoints()
+            except ApiError as exc:
+                LOG.info("Список live PandaScore: %s", exc)
+                self.panda_live_after = stamp + max(exc.retry_after, 120)
+            else:
+                self.panda_live_after = stamp + 45
+        candidates = {match["id"] for match in matches if match["status"] == "live"
+                      and match["id"] not in self.cito_watching and match["id"] in self.panda_streams}
+        for match_id, (_, task) in list(self.watches.items()):
+            if match_id not in candidates and not task.done():
+                task.cancel()
+        for match in matches:
+            match_id = match["id"]
+            if match["status"] == "finished":
                 if match_id in self.watches:
                     self.watches[match_id][1].cancel()
-                if follows and match["status"] == "finished":
+                last = int(self.db.get_meta("final_attempt:" + match_id) or 0)
+                if stamp - last >= 180 and (match_id not in self.cito_watching or
+                                            stamp - (match.get("ends") or stamp) > 120):
+                    self.db.set_meta("final_attempt:" + match_id, stamp)
                     await self.live.sync_finished(match)
                 continue
-            if match_id not in self.watches and sum(not task.done() for _, task in self.watches.values()) < 4:
-                self.watches[match_id] = (stamp + 45, asyncio.create_task(self.live.watch(match_id)))
+            if (match_id in candidates and match_id not in self.watches
+                    and sum(not task.done() for _, task in self.watches.values()) < 4):
+                self.watches[match_id] = (stamp + 45, asyncio.create_task(
+                    self.live.watch(match_id, self.panda_streams[match_id])
+                ))
 
     async def background(self, job, delay):
         while True:
