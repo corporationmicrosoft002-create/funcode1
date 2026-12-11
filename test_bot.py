@@ -166,6 +166,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         ]}])
         self.assertEqual(await feeds.frame_endpoints(), {"p42": "wss://live.pandascore.co/matches/42"})
 
+    async def test_joining_panda_mid_map_does_not_wait_for_map_end(self):
+        self.bot.live.frame(self.match, frame(100, "Mirage", [2, 4]))
+        self.bot.live.frame(self.match, frame(100, "Mirage", [2, 5]))
+        events = self.bot.db.run("SELECT position FROM events").fetchall()
+        self.assertEqual(events, [(1007,)])
+
     async def test_cito_snapshot_counts_rounds_in_pandascore_team_order(self):
         row = {"id": "cs2-match-1234", "startsAt": iso(self.stamp), "teams": {
             "team1Id": "r", "team1Name": "Redline", "team2Id": "n", "team2Name": "Northstar",

@@ -78,10 +78,8 @@ class Live:
             return None
         state["name"] = map_name
         if delta in ([1, 0], [0, 1]):
-            if state.get("gap"):
-                state.setdefault("pending", []).append((sum(scores), scores, delta.index(1)))
-            else:
-                self.round(match, game, state, sum(scores), scores, delta.index(1))
+            self.round(match, game, state, sum(scores), scores, delta.index(1))
+            state["last_announced"] = sum(scores)
         elif sum(delta) > 1:
             state["gap"] = True
         state["scores"] = scores
@@ -104,7 +102,7 @@ class Live:
             if not scores:
                 continue
             delta = [new - old for new, old in zip(scores, last)]
-            if delta in ([1, 0], [0, 1]):
+            if delta in ([1, 0], [0, 1]) and sum(scores) > state.get("last_announced", 0):
                 self.round(match, game, state, sum(scores), scores, delta.index(1), row.get("outcome"))
             last = scores
 
