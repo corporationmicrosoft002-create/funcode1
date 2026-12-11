@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from urllib.parse import urlencode
 
@@ -204,22 +204,33 @@ class Feeds:
                 return
             page += 1
 
-    async def valve_rankings(self, year):
+    async def valve_snapshot(self, today):
+        year = today.year
+        repository = "ValveSoftware/counter-strike_regional_standings"
         directory = "https://api.github.com/repos/ValveSoftware/counter-strike_regional_standings/contents/live"
         try:
             entries = await self.session.request("GitHub", f"{directory}/{year}")
         except ApiError as exc:
-            if exc.status != 404:
+            if exc.status not in (403, 404, 429):
                 raise
             entries = []
         files = [entry for entry in entries if entry["name"].startswith("standings_global_")]
-        if not files:
-            entries = await self.session.request("GitHub", f"{directory}/{year - 1}")
-            files = [entry for entry in entries if entry["name"].startswith("standings_global_")]
-        if not files:
-            return {}
-        latest = max(files, key=lambda entry: entry["name"])
-        contents = await self.session.text("Valve", latest["download_url"])
+        if files:
+            latest = max(files, key=lambda entry: entry["name"])
+            return await self.session.text("Valve", latest["download_url"])
+        monday = today - timedelta(days=today.weekday())
+        for week in range(8):
+            date = monday - timedelta(weeks=week)
+            url = f"https://raw.githubusercontent.com/{repository}/main/live/{date.year}/standings_global_{date:%Y_%m_%d}.md"
+            try:
+                return await self.session.text("Valve", url)
+            except ApiError as exc:
+                if exc.status != 404:
+                    raise
+        return ""
+
+    async def valve_rankings(self, today):
+        contents = await self.valve_snapshot(today)
         ranks = {}
         for line in contents.splitlines():
             fields = [field.strip() for field in line.strip().split("|")]

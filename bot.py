@@ -133,14 +133,15 @@ class Bot:
                          sum(event["tier"] == "2" for event in events.values()), len(teams))
         if int(self.db.get_meta("valve_sync") or 0) + 86400 < stamp:
             try:
-                ranks = await self.feeds.valve_rankings(datetime.now(timezone.utc).year)
+                ranks = await self.feeds.valve_rankings(datetime.now(timezone.utc).date())
             except ApiError as exc:
                 LOG.warning("Рейтинг Valve: %s", exc)
             else:
                 if ranks:
                     self.ranks = ranks
                     self.db.set_meta("valve_ranks", json.dumps(ranks))
-                self.db.set_meta("valve_sync", stamp)
+                    self.db.set_meta("valve_sync", stamp)
+                    LOG.info("Рейтинг Valve обновлён: %s команд.", len(ranks))
 
     def channel_follows(self, match):
         return bool(self.channel and ("*" in self.channel_teams or self.channel_teams.intersection(teams_key(match))))

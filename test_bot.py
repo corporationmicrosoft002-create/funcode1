@@ -1,11 +1,12 @@
+from datetime import date
 from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from bot import Bot, COMMANDS, iso
-from feeds import parse_panda, parse_tournament
+from feeds import ApiError, Feeds, parse_panda, parse_tournament
 from messages import day_window
 
 
@@ -131,6 +132,14 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.list_tournaments("1", "UTC", "Tier 2 Cup")
             self.assertIn("Team with no fixture", self.bot.tg.messages[-1][1])
         self.assertEqual(len(COMMANDS), 18)
+
+    async def test_valve_snapshot_when_github_api_is_rate_limited(self):
+        session = type("Session", (), {})()
+        session.request = AsyncMock(side_effect=ApiError("GitHub", 403))
+        session.text = AsyncMock(return_value="| 3 | 1800 | Vitality | Roster |")
+        ranks = await Feeds(session, None, None).valve_rankings(date(2026, 12, 11))
+        self.assertEqual(ranks, {"vitality": 3})
+        self.assertIn("standings_global_2026_12_07.md", session.text.await_args.args[1])
 
 
 if __name__ == "__main__":
