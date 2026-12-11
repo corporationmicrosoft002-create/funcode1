@@ -24,6 +24,46 @@ def versus(score):
     return f"{score[0]}:{score[1]}"
 
 
+def map_lines(match, maps, *, include_planned=False):
+    lines = []
+    for game in maps:
+        if not (game["finished"] or game["live"] or include_planned and game["name"]):
+            continue
+        detail = f'<b>{versus(game["scores"])}</b>' if game["scores"] else ""
+        if game["finished"] and game["winner"] is not None:
+            detail = " · ".join(filter(None, (detail, "победа " + escape(match["teams"][game["winner"]]["name"]))))
+        if game["live"]:
+            detail = " · ".join(filter(None, (detail, "идёт")))
+        label = escape(game["name"] or f'Карта {game["number"]}')
+        lines.append(f"{label} · {detail}" if detail else label)
+    return lines
+
+
+def map_win_rates(match, histories, maps):
+    counts = [Counter(), Counter()]
+    wins = [Counter(), Counter()]
+    labels = {}
+    for index, (team, history) in enumerate(zip(match["teams"], histories)):
+        for item in history:
+            if not 0 <= match["starts"] - item["starts"] <= 90 * 86400:
+                continue
+            for game in maps.get(item["id"], []):
+                label = game.get("name")
+                if not label or not game.get("winner"):
+                    continue
+                key = label.lower().removeprefix("de_").replace(" ", "").replace("_", "")
+                labels.setdefault(key, label)
+                counts[index][key] += 1
+                wins[index][key] += int(game["winner"] == team["id"])
+    keys = sorted(labels, key=lambda key: (-min(counter[key] for counter in counts), labels[key]))
+    rows = []
+    for key in keys:
+        values = [f"{won[key] / seen[key]:.0%} ({won[key]}/{seen[key]})" if seen[key] else "—"
+                  for won, seen in zip(wins, counts)]
+        rows.append(f"{escape(labels[key])} · {' / '.join(values)}")
+    return rows
+
+
 def status_line(match, zone):
     date = local_time(match["starts"], zone).strftime("%d.%m · %H:%M")
     parts = [date, escape(match["event"])]
@@ -68,9 +108,8 @@ def preview(match, zone, histories, maps):
     if match["stage"]:
         lines.append(escape(match["stage"]))
     summary, form, meetings = [], [], {}
-    map_counts = [Counter(), Counter()]
-    map_wins = [Counter(), Counter()]
-    for index, (team, history) in enumerate(zip(match["teams"], histories)):
+    rows = map_win_rates(match, histories, maps)
+    for team, history in zip(match["teams"], histories):
         recent = [item for item in history
                   if match["starts"] - item["starts"] <= 7_776_000 and item.get("winner")]
         if recent:
@@ -88,17 +127,6 @@ def preview(match, zone, histories, maps):
         for item in history:
             if teams_key(item) == teams_key(match) and item.get("winner"):
                 meetings[item["id"]] = item
-        for item in recent:
-            for game in maps.get(item["id"], []):
-                map_name = game.get("name")
-                if map_name and game.get("winner"):
-                    map_counts[index][map_name] += 1
-                    map_wins[index][map_name] += int(game["winner"] == team["id"])
-    common = sorted(map_counts[0].keys() & map_counts[1].keys(), key=lambda key: (
-        -min(map_counts[0][key], map_counts[1][key]), key
-    ))[:4]
-    if common:
-        summary.append(f"По картам есть общая статистика, в том числе на {escape(common[0])}.")
     lines.extend(["", "<b>За чем следить</b>", " ".join(summary) if summary else
                   "Истории матчей пока недостаточно для разбора формы команд."])
     if form:
@@ -108,11 +136,9 @@ def preview(match, zone, histories, maps):
         for item in sorted(meetings.values(), key=lambda row: row["starts"], reverse=True)[:3]:
             lines.append(local_time(item["starts"], zone).strftime("%d.%m") + " · " + title(item)
                          + (f' · {versus(item["scores"])}' if item.get("scores") else ""))
-    if common:
-        lines.extend(["", "🗺 <b>Победы на картах</b> · по доступным сериям за 90 дней"])
-        for key in common:
-            values = [f"{wins[key]}/{counts[key]}" for wins, counts in zip(map_wins, map_counts)]
-            lines.append(f"{escape(key)} · {' vs '.join(values)}")
+    if rows:
+        lines.extend(["", "🗺 <b>Победы на картах</b> · по доступным сериям за 90 дней",
+                      title(match), *rows[:4]])
     elif form:
         lines.extend(["", "Статистика по картам пока недоступна."])
     return "\n".join(lines)

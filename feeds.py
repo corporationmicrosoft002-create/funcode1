@@ -112,9 +112,24 @@ def parse_tournament(raw):
 
 
 def score_for(rows, team_ids, score_key):
-    by_id = {str(row.get("team_id") or row.get("id")): row.get(score_key) for row in rows}
+    by_id = {}
+    for row in rows:
+        team = row.get("team")
+        key = row.get("team_id") or (team.get("id") if isinstance(team, dict) else team) or row.get("id")
+        by_id[str(key)] = row.get(score_key)
     values = [by_id.get(team_id) for team_id in team_ids]
     return values if all(type(value) is int and value >= 0 for value in values) else None
+
+
+def panda_game(raw, position=None, team_ids=()):
+    winner = raw.get("winner_id") or (raw.get("winner") or {}).get("id")
+    status = raw.get("status")
+    return {
+        "id": str(raw.get("id") or ""), "number": raw.get("position") or position,
+        "name": name(raw.get("map")), "winner": str(winner) if winner else None,
+        "finished": raw.get("finished") is True or status in ("finished", "completed"),
+        "scores": score_for(raw.get("rounds_score") or [], team_ids, "score") if len(team_ids) == 2 else None,
+    }
 
 
 def parse_panda(raw):
@@ -131,8 +146,7 @@ def parse_panda(raw):
     event = event_name(tournament, series, league)
     stage = name(tournament)
     ids = [str(team.get("id") or "") for team in teams]
-    games = [{"id": str(game["id"]), "number": game.get("position") or index,
-              "name": name(game.get("map"))}
+    games = [panda_game(game, index, ids)
              for index, game in enumerate(raw.get("games", []), 1) if game.get("id")]
     games.sort(key=lambda game: game["number"])
     return {
@@ -147,6 +161,7 @@ def parse_panda(raw):
         "bo": raw.get("number_of_games"), "status": STATUS.get(raw.get("status"), "scheduled"),
         "stream": stream, "scores": score_for(raw.get("results") or [], ids, "score") if all(ids) else None,
         "winner": str(raw["winner_id"]) if raw.get("winner_id") else None,
+        "provider_updated": timestamp(raw.get("modified_at")),
         "games": games,
         "sources": {"PandaScore": "https://pandascore.co/"},
     }
@@ -177,9 +192,9 @@ class Feeds:
         self.cito_key = cito_key
         self.cito_cache = {}
 
-    async def panda(self, path, **params):
+    async def panda(self, path, *, timeout=20, **params):
         return await self.session.request("PandaScore", PANDA + path, params=params,
-                                          headers={"Authorization": "Bearer " + self.panda_key})
+                                          headers={"Authorization": "Bearer " + self.panda_key}, timeout=timeout)
 
     async def fixtures(self, state, **params):
         rows = await self.panda("/csgo/matches/" + state, **{

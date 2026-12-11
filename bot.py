@@ -16,9 +16,9 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from catalog import button, catalog, find_named, match_line, page_items, tier_buttons, tier_matches, tournament_card
-from feeds import ApiError, Feeds, HttpClient, normalized, parse_panda, parse_tournament, score_for, teams_key
-from live import Live, cito_match, collect_game
-from messages import day_window, local_time, preview, status_line, title, versus
+from feeds import ApiError, Feeds, HttpClient, normalized, panda_game, parse_panda, parse_tournament, teams_key
+from live import Live, cito_match
+from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
 from storage import Database, WorkerAlreadyRunning
 
 
@@ -110,6 +110,8 @@ class Bot:
         self.gg_after = 0
         self.panda_live_after = 0
         self.panda_streams = {}
+        self.panda_score_after = 0
+        self.panda_map_after = 0
         self.cito_after = 0
         self.cito_watching = set()
         self.logged_panda_sync = False
@@ -158,6 +160,46 @@ class Bot:
     def channel_follows(self, match):
         return bool(self.channel and ("*" in self.channel_teams or self.channel_teams.intersection(teams_key(match))))
 
+    def save_panda_fixture(self, match, stamp):
+        old = self.db.match(match["id"])
+        if old:
+            if old.get("provider_updated", 0) > match["provider_updated"]:
+                return
+            for key in ("gg_id", "stars", "cito_id"):
+                if key in old:
+                    match[key] = old[key]
+            match["sources"].update(old["sources"])
+        if match["status"] == "live":
+            match["scores"] = self.live.series_score(match)
+        self.db.save_match({**match, "updated": stamp})
+
+    async def refresh_live(self):
+        stamp = now()
+        if not self.feeds.panda_key or self.panda_score_after > stamp:
+            return
+        self.panda_score_after = stamp + 12
+        previously_live = {match["id"] for match in self.matches(1)
+                           if match["id"].startswith("p") and match["status"] == "live"}
+        try:
+            raws = await self.feeds.panda("/csgo/matches/running", timeout=6, **{
+                "filter[videogame_title]": "cs-2", "page[size]": 100,
+            })
+            for raw in raws:
+                if match := parse_panda(raw):
+                    self.save_panda_fixture(match, stamp)
+                    previously_live.discard(match["id"])
+            if previously_live:
+                raws = await self.feeds.panda("/csgo/matches", timeout=6, **{
+                    "filter[id]": ",".join(key[1:] for key in sorted(previously_live)),
+                    "page[size]": 100,
+                })
+                for raw in raws:
+                    if "p" + str(raw["id"]) in previously_live and (match := parse_panda(raw)):
+                        self.save_panda_fixture(match, stamp)
+        except ApiError as exc:
+            self.panda_score_after = stamp + max(exc.retry_after, 45)
+            LOG.info("Обновление live-счёта: %s", exc)
+
     async def fixture_cycle(self):
         stamp = now()
         begin = stamp - (1 if self.logged_panda_sync else 7) * 86400
@@ -179,14 +221,7 @@ class Bot:
                         match = parse_panda(raw)
                         if not match:
                             continue
-                        old = self.db.match(match["id"])
-                        if old and old.get("gg_id"):
-                            match.update(gg_id=old["gg_id"], stars=old.get("stars", 0))
-                            match["sources"].update(old["sources"])
-                        if old and old.get("cito_id"):
-                            match["cito_id"] = old["cito_id"]
-                            match["sources"]["Cito"] = "https://citoapi.com/cs2-api/"
-                        self.db.save_match({**match, "updated": stamp})
+                        self.save_panda_fixture(match, stamp)
                         synced += 1
                         if match["tier"] in tiers:
                             tiers[match["tier"]] += 1
@@ -257,19 +292,19 @@ class Bot:
         visible, pages = page_items(matches, page, f"{prefix}:{tier}", 6)
         lines = [heading, f"Время · {escape(zone)}"]
         for match in visible:
-            scores = match.get("scores")
+            states = self.live.map_states(match) if match["status"] in ("live", "finished") else []
+            scores = self.live.series_score(match, states) if states else match.get("scores")
             score = f" · серия {versus(scores)}" if scores is not None and match["status"] in ("live", "finished") else ""
             if mode == "live":
-                states = [self.db.round_state(game["id"]) for game in match["games"]]
-                recent = next((state for state in reversed(states) if "scores" in state), None)
+                recent = next((state for state in reversed(states) if state["live"]), None)
                 if recent:
-                    score = f' · {escape(recent["name"])} {versus(recent["scores"])}' + score
+                    score = f' · {escape(recent["name"] or "Карта")} {versus(recent["scores"])}' + score
             label = " · перенесён" if match["status"] == "postponed" else (
                 " · отменён" if match["status"] == "cancelled" else ""
             )
             lines.append(f'\n{STATUSES[match["status"]]} <b>{title(match)}</b>{score}\n'
                          + status_line(match, zone) + label)
-            if mode in ("results", "yesterday") and (maps := self.saved_map_results(match)):
+            if mode in ("live", "results", "yesterday") and (maps := map_lines(match, states)):
                 lines.append("🗺 " + " · ".join(maps))
             if navigation:
                 rows.append([button("📋 " + " vs ".join(team["name"] for team in match["teams"])[:48],
@@ -315,14 +350,35 @@ class Bot:
         histories = [[item for item in rows if item["starts"] < match["starts"]
                       and any(team["id"] == match["teams"][index]["id"] for team in item["teams"])]
                      for index, rows in enumerate(histories)]
-        recent = {item["id"] for rows in histories for item in rows[:5]}
+        recent = {item["id"]: item for rows in histories for item in rows[:6]}
 
-        async def maps(match_id):
-            async def load():
-                return [collect_game(raw) for raw in await self.feeds.games(match_id)]
-            return match_id, await self.cached(self.map_history, match_id, load, 100)
+        async def maps(item):
+            embedded = [game for game in item["games"] if game.get("name") and game.get("winner")]
+            if embedded and len(embedded) >= sum(item["scores"] or []):
+                return item["id"], embedded
+            details = await self.panda_map_details(item)
+            by_id = {game["id"]: game for game in embedded}
+            by_id.update((game["id"], game) for game in (panda_game(raw) for raw in details)
+                         if game["id"] and game["name"] and game["winner"])
+            return item["id"], list(by_id.values())
 
-        return histories, dict(await asyncio.gather(*(maps(key) for key in recent)))
+        return histories, dict(await asyncio.gather(*(maps(item) for item in recent.values())))
+
+    async def panda_map_details(self, match):
+        if not self.feeds.panda_key or not match["id"].startswith("p"):
+            return []
+
+        async def load():
+            if self.panda_map_after > now():
+                return []
+            try:
+                return await self.feeds.games(match["id"])
+            except ApiError as exc:
+                if exc.status == 403:
+                    self.panda_map_after = now() + 900
+                raise
+
+        return await self.cached(self.map_history, ("maps", match["id"]), load, 100)
 
     def match_buttons(self, chat, match):
         subscriptions = set(self.db.subscriptions(chat))
@@ -341,6 +397,7 @@ class Bot:
         if match["stream"]:
             links.append({"text": "📺 Трансляция", "url": match["stream"]})
         rows.append(links)
+        rows.append([button("🗺 Статистика по картам", "maps:" + match_id)])
         return rows
 
     async def send_match(self, chat, zone, match_id):
@@ -348,34 +405,31 @@ class Bot:
         if not match:
             await self.tg.send(chat, "Матч больше не в расписании.")
             return
-        histories, maps = await self.stats(match)
-        text = preview(match, zone, histories, maps)
-        if match["status"] == "finished":
-            results = await self.map_results(match)
-            text = "🏁 " + match_line(match, zone) + ("\n🗺 " + results if results else "") + "\n\n" + text
+        if match["status"] == "live":
+            await self.refresh_live()
+            match = self.db.match(match_id) or match
+        if match["status"] in ("finished", "live"):
+            text = await self.map_overview(match, zone)
+        else:
+            histories, maps = await self.stats(match)
+            text = preview(match, zone, histories, maps)
         await self.tg.send(chat, text, self.match_buttons(chat, match))
 
-    def saved_map_results(self, match):
-        parts = []
-        for game in match["games"]:
-            state = self.db.round_state(game["id"])
-            if state.get("finished"):
-                parts.append(f'{escape(state["name"])} {versus(state["scores"])}')
-        return parts
-
-    async def map_results(self, match):
-        parts = self.saved_map_results(match)
-        if parts or not self.feeds.panda_key or not match["id"].startswith("p"):
-            return " · ".join(parts)
-        async def load():
-            return await self.feeds.games(match["id"])
-
-        for raw in await self.cached(self.map_history, ("result", match["id"]), load, 100):
-            scores = score_for(raw.get("rounds_score") or [], [team["id"] for team in match["teams"]], "score")
-            label = collect_game(raw)["name"]
-            if scores and label:
-                parts.append(escape(label) + " " + versus(scores))
-        return " · ".join(parts)
+    async def map_overview(self, match, zone):
+        details = await self.panda_map_details(match) if match["status"] in ("live", "finished") else []
+        states = self.live.map_states(match, details)
+        scores = self.live.series_score(match, states)
+        lines = [f"🗺 <b>{title(match)}</b>"]
+        if scores is not None and match["status"] in ("live", "finished"):
+            lines.append(f"Счёт серии · <b>{versus(scores)}</b>")
+        lines.extend(map_lines(match, states, include_planned=True) or
+                     ["Источник пока не передал счёт или названия карт."])
+        if match["status"] == "live" and not any(state["live"] for state in states):
+            lines.append("Пораундовые данные для этой карты пока недоступны.")
+        stamp = max(match.get("provider_updated", 0), *(state["updated"] for state in states), 0)
+        if stamp:
+            lines.append(f'Обновление данных · {local_time(stamp, zone):%d.%m %H:%M:%S}')
+        return "\n".join(lines)
 
     def choices(self, kind):
         events, teams = self.catalogs()
@@ -589,6 +643,8 @@ class Bot:
         kind, _, subject = value.partition(":")
         if action == "day":
             tier, separator, page = subject.partition(":")
+            if kind == "live":
+                await self.refresh_live()
             await self.tg.send(chat, *self.agenda(zone, mode=kind, tier=tier if separator else "all",
                                                   page=int(page if separator else tier)))
         elif action == "tournaments":
@@ -613,6 +669,19 @@ class Bot:
             await self.timezone_menu(chat, zone)
         elif action == "match":
             await self.send_match(chat, zone, value)
+        elif action == "maps":
+            if match := self.db.match(value):
+                if match["status"] == "live":
+                    await self.refresh_live()
+                    match = self.db.match(value) or match
+                overview = await self.map_overview(match, zone)
+                histories, maps = await self.stats(match)
+                rates = map_win_rates(match, histories, maps)
+                form = "<b>Победы по картам за 90 дней</b>\n"
+                form += "\n".join([title(match), *rates]) if rates else "Нет доступной статистики по сыгранным картам."
+                await self.tg.send(chat, overview + "\n\n" + form)
+            else:
+                await self.tg.send(chat, "Матч больше не в расписании.")
         elif action == "sources":
             match = self.db.match(value)
             if match:
@@ -645,8 +714,12 @@ class Bot:
                     await self.tg.send(chat, "Этот матч уже нельзя включить в трансляцию.")
                 else:
                     self.db.subscribe(chat, kind, subject, now())
-                    label = ("🎙 Трансляция включена. Сводки придут, если источник передаёт раунды для этого матча."
-                             if kind == "rounds" else "🔔 Подписка включена.")
+                    label = "🔔 Подписка включена."
+                    if kind == "rounds":
+                        if int(self.db.get_meta("live_unavailable:" + subject) or 0) > now():
+                            label = "🎙 Подписка включена. PandaScore пока не отдаёт раунды для этого матча."
+                        else:
+                            label = "🎙 Подписка включена. Сводки придут, когда источник передаст раунды."
                     await self.tg.send(chat, label)
         elif action in ("zone", "minutes", "digest"):
             await self.change_settings(chat, action, value)
@@ -697,6 +770,8 @@ class Bot:
             if command == "/start" and not self.db.get_meta("zone_chosen:" + chat):
                 await self.timezone_menu(chat, zone)
         elif command in ("/today", "/tomorrow", "/upcoming", "/live", "/results", "/yesterday"):
+            if command == "/live":
+                await self.refresh_live()
             kind = {"/today": "0", "/tomorrow": "1"}.get(command, command[1:])
             await self.tg.send(chat, *self.agenda(zone, mode=kind))
         elif command == "/tournament":
@@ -854,6 +929,7 @@ class Bot:
 
     async def live_cycle(self):
         stamp = now()
+        await self.refresh_live()
         for match_id, (until, task) in list(self.watches.items()):
             if task.done() and stamp >= until:
                 if not task.cancelled():
@@ -882,7 +958,8 @@ class Bot:
             else:
                 self.panda_live_after = stamp + 45
         candidates = {match["id"] for match in matches if match["status"] == "live"
-                      and match["id"] not in self.cito_watching and match["id"] in self.panda_streams}
+                      and match["id"] not in self.cito_watching and match["id"] in self.panda_streams
+                      and int(self.db.get_meta("live_unavailable:" + match["id"]) or 0) <= stamp}
         for match_id, (_, task) in list(self.watches.items()):
             if match_id not in candidates and not task.done():
                 task.cancel()

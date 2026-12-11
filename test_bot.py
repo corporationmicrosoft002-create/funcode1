@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from bot import Bot, COMMANDS, iso, receive_webhook
 from feeds import ApiError, Feeds, parse_panda, parse_tournament
+from messages import map_win_rates
 from live import cito_match
 from messages import day_window
 
@@ -165,6 +166,44 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             {"match_id": 45, "type": "frames", "open": False, "url": "wss://live.pandascore.co/matches/45"},
         ]}])
         self.assertEqual(await feeds.frame_endpoints(), {"p42": "wss://live.pandascore.co/matches/42"})
+
+    async def test_live_series_uses_confirmed_maps_when_fixture_score_is_behind(self):
+        raw = fixture(iso(self.stamp))
+        raw["results"] = [{"team_id": 10, "score": 0}, {"team_id": 20, "score": 1}]
+        raw["games"][0].update(status="finished", winner={"id": 20}, rounds_score=[
+            {"team_id": 10, "score": 10}, {"team_id": 20, "score": 13},
+        ])
+        raw["games"][1].update(status="finished", winner={"id": 10}, rounds_score=[
+            {"team_id": 20, "score": 14}, {"team_id": 10, "score": 16},
+        ])
+        match = parse_panda(raw)
+        self.bot.db.save_match(match)
+        text, _ = self.bot.agenda("UTC", live=True)
+        self.assertIn("серия 1:1", text)
+        self.assertIn("Ancient", text)
+        self.assertIn("16:14", text)
+        self.assertNotIn("серия 0:1", text)
+        overview = await self.bot.map_overview(match, "UTC")
+        self.assertIn("Счёт серии · <b>1:1</b>", overview)
+        self.assertIn("победа Northstar", overview)
+
+    async def test_refresh_live_reads_running_fixtures_and_stale_responses_cannot_replace_them(self):
+        fixture_data = fixture(iso(self.stamp))
+        fixture_data["modified_at"] = iso(self.stamp)
+        self.bot.feeds.panda_key = "test"
+        self.bot.feeds.panda = AsyncMock(return_value=[fixture_data])
+        await self.bot.refresh_live()
+        self.assertEqual(self.bot.feeds.panda.await_args.args[0], "/csgo/matches/running")
+        old = self.bot.db.match("p42")
+        self.bot.save_panda_fixture({**old, "provider_updated": self.stamp - 1, "status": "scheduled"}, self.stamp)
+        self.assertEqual(self.bot.db.match("p42")["status"], "live")
+
+    async def test_map_win_percentage_displays_sample_and_missing_data(self):
+        history = {"id": "p101", "starts": self.stamp - 86400}
+        results = map_win_rates(self.match, ([history], []), {"p101": [
+            {"name": "Dust2", "winner": "10"}, {"name": "Dust2", "winner": "20"},
+        ]})
+        self.assertEqual(results, ["Dust2 · 50% (1/2) / —"])
 
     async def test_joining_panda_mid_map_does_not_wait_for_map_end(self):
         self.bot.live.frame(self.match, frame(100, "Mirage", [2, 4]))

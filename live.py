@@ -3,7 +3,7 @@ import json
 import logging
 import time
 
-from feeds import ApiError, SIDES, name, normalized, score_for, teams_key, timestamp
+from feeds import ApiError, SIDES, name, normalized, panda_game, score_for, teams_key, timestamp
 from messages import map_message, round_message, title, versus
 
 
@@ -12,15 +12,6 @@ LOG = logging.getLogger(__name__)
 
 def ids_for(match):
     return [team["id"] for team in match["teams"]]
-
-
-def collect_game(raw):
-    game = raw.get("game") or {}
-    winner = raw.get("winner") or game.get("winner") or {}
-    winner_id = raw.get("winner_id") or game.get("winner_id") or winner.get("id")
-    return {"id": str(raw.get("id") or game.get("id") or ""),
-            "number": raw.get("position"), "name": name(raw.get("map")),
-            "winner": str(winner_id) if winner_id else None}
 
 
 def cito_teams(raw):
@@ -45,6 +36,50 @@ class Live:
         self.db = db
         self.feeds = feeds
 
+    def map_states(self, match, details=()):
+        ids = ids_for(match)
+        detailed = {game["id"]: game for game in (panda_game(row, team_ids=ids) for row in details)}
+        games = {game["id"]: game for game in match["games"]}
+        for key, game in detailed.items():
+            if key and game["number"]:
+                games.setdefault(key, game)
+        for number in range(1, (match["bo"] or 3) + 1):
+            key = f'cito:{match["id"]}:{number}'
+            if not any(game["number"] == number for game in games.values()) and self.db.round_state(key):
+                games[key] = {"id": key, "number": number, "name": ""}
+        result = []
+        for game in sorted(games.values(), key=lambda item: item["number"]):
+            rich = detailed.get(game["id"], {})
+            state = self.db.round_state(game["id"])
+            winner = rich.get("winner") or game.get("winner")
+            winner = ids.index(winner) if winner and winner in ids else state.get("winner")
+            finished = rich.get("finished") or game.get("finished") or state.get("finished", False)
+            official = rich.get("scores") or game.get("scores")
+            result.append({
+                "number": game["number"], "name": rich.get("name") or game.get("name") or state.get("name"),
+                "winner": winner, "finished": finished,
+                "scores": (official or state.get("scores")) if finished else (state.get("scores") or official),
+                "live": bool(state.get("scores")) and not finished,
+                "series": state.get("series"),
+                "updated": state.get("updated", 0),
+            })
+        return result
+
+    def series_score(self, match, maps=None):
+        if maps is None:
+            maps = self.map_states(match)
+        won = [sum(game["finished"] and game["winner"] == side for game in maps) for side in (0, 1)]
+        scores = match.get("scores")
+        finished_scores = [game["series"] for game in maps if game.get("series")]
+        limit = match["bo"] or 9
+        candidates = [score for score in [scores, *finished_scores, won]
+                      if score is not None and sum(score) <= limit and all(
+                          score[i] >= won[i] for i in (0, 1)
+                      )]
+        if not scores and candidates == [[0, 0]]:
+            return None
+        return max(candidates, key=sum) if candidates else scores
+
     def round(self, match, game, state, number, scores, winner, outcome="", *, happened=None, source=""):
         text = round_message(match, state["name"], number, scores, winner, outcome)
         if source:
@@ -68,15 +103,19 @@ class Live:
         if state.get("finished"):
             return None
         map_name = name(frame.get("map"), state.get("name") or game.get("name") or f'Карта {game["number"]}')
+        series = score_for([frame[side] for side in SIDES], ids, "score")
         last = state.get("scores", [0, 0])
         delta = [new - old for new, old in zip(scores, last)]
         winner_id = str(game_data.get("winner_id"))
         finished = bool(game_data.get("finished") and winner_id in ids)
-        if scores == last and not finished and state.get("name") == map_name:
+        if scores == last and not finished and state.get("name") == map_name and state.get("series") == series:
             return None
         if min(delta) < 0:
             return None
         state["name"] = map_name
+        state["updated"] = int(time.time())
+        if series is not None:
+            state["series"] = series
         if delta in ([1, 0], [0, 1]):
             self.round(match, game, state, sum(scores), scores, delta.index(1))
             state["last_announced"] = sum(scores)
@@ -153,6 +192,7 @@ class Live:
             state = self.db.round_state(game["id"])
             label = name(item.get("mapName"), game["name"] or f"Карта {number}")
             state["name"] = label
+            state["updated"] = int(time.time())
             game["name"] = label
             previous_count = state.get("cito_count")
             scores = [0, 0]
@@ -203,8 +243,12 @@ class Live:
                             await self.complete(match, game, self.db.round_state(game["id"]))
         except (WebSocketException, OSError, TimeoutError, ValueError) as exc:
             response = getattr(exc, "response", None)
+            close = getattr(exc, "rcvd", None)
+            code = response.status_code if response is not None else getattr(close, "code", None)
+            if code in (401, 403, 4001, 4003):
+                self.db.set_meta("live_unavailable:" + match_id, int(time.time()) + 900)
             LOG.info("Поток PandaScore %s закрыт (%s%s).", match_id, type(exc).__name__,
-                     f" HTTP {response.status_code}" if response is not None else "")
+                     f", код {code}" if code is not None else "")
 
     async def sync_finished(self, match):
         if self.db.get_meta("final:" + match["id"]):
@@ -217,9 +261,9 @@ class Live:
         ids = ids_for(match)
         games = {game["id"]: game for game in match["games"]}
         for raw in raws:
-            game = collect_game(raw)
+            game = panda_game(raw, team_ids=ids)
             saved = games.get(game["id"])
-            scores = score_for(raw.get("rounds_score") or [], ids, "score")
+            scores = game["scores"]
             if not saved or game["winner"] not in ids or scores is None:
                 continue
             state = self.db.round_state(game["id"])
@@ -230,9 +274,10 @@ class Live:
             self.db.save_round_state(game["id"], state)
             await self.complete(match, saved, state, force_backfill=True)
         self.summaries(match)
-        if not self.db.get_meta("final:" + match["id"]) and match["scores"] and match["winner"] in ids:
+        confirmed_score = self.series_score(match, self.map_states(match, raws))
+        if not self.db.get_meta("final:" + match["id"]) and confirmed_score and match["winner"] in ids:
             winner = match["teams"][ids.index(match["winner"])]["name"]
             self.db.event(match["id"], 999_999, int(time.time()),
                           f"🏆 <b>GG! {escape(winner)} выигрывает серию</b>\n"
-                          f'<b>{versus(match["scores"])}</b> · {title(match)}')
+                          f'<b>{versus(confirmed_score)}</b> · {title(match)}')
             self.db.set_meta("final:" + match["id"], "1")
