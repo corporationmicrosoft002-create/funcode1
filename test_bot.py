@@ -51,7 +51,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.environment = patch.dict("os.environ", {
             "DATABASE_URL": "", "SQLITE_PATH": str(Path(self.temp.name) / "test.sqlite3"),
-            "CHANNEL_CHAT_ID": "", "PANDASCORE_TOKEN": "", "GGSCORE_API_KEY": "",
+            "CHANNEL_CHAT_ID": "", "PANDASCORE_TOKEN": "", "GGSCORE_API_KEY": "", "CITO_API_KEY": "",
         })
         self.environment.start()
         self.addCleanup(self.environment.stop)
