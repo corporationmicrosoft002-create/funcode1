@@ -27,6 +27,8 @@ def versus(score):
 def status_line(match, zone):
     date = local_time(match["starts"], zone).strftime("%d.%m · %H:%M")
     parts = [date, escape(match["event"])]
+    if match.get("tier"):
+        parts.append(f'Tier {match["tier"]}')
     if match["bo"]:
         parts.append(f'BO{match["bo"]}')
     return " · ".join(parts)

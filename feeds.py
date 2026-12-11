@@ -10,7 +10,9 @@ PANDA = "https://api.pandascore.co"
 GG = "https://ggscore.net/api/v2"
 SIDES = ("counter_terrorists", "terrorists")
 STATUS = {"not_started": "scheduled", "upcoming": "scheduled", "running": "live",
-          "finished": "finished", "canceled": "cancelled", "postponed": "postponed"}
+          "finished": "finished", "canceled": "cancelled", "cancelled": "cancelled",
+          "postponed": "postponed"}
+TIERS = {"s": "1", "a": "2", "b": "2"}
 
 
 class ApiError(Exception):
@@ -30,8 +32,12 @@ class HttpClient:
         async with self.limit:
             return await asyncio.to_thread(self._fetch, service, method, url, payload, params, headers, timeout)
 
+    async def text(self, service, url):
+        async with self.limit:
+            return await asyncio.to_thread(self._fetch, service, "GET", url, None, None, {}, 12, True)
+
     @staticmethod
-    def _fetch(service, method, url, payload, params, headers, timeout):
+    def _fetch(service, method, url, payload, params, headers, timeout, plain=False):
         try:
             with requests.request(method, url, json=payload, params=params, headers=headers, timeout=timeout) as response:
                 if response.status_code >= 400:
@@ -42,7 +48,7 @@ class HttpClient:
                         except ValueError:
                             pass
                     raise ApiError(service, response.status_code, retry)
-                return response.json()
+                return response.content.decode("utf-8") if plain else response.json()
         except (requests.RequestException, ValueError):
             raise ApiError(service, 0) from None
 
@@ -69,6 +75,33 @@ def teams_key(match):
     return tuple(sorted(normalized(team["name"]) for team in match["teams"]))
 
 
+def group_id(tournament, series):
+    if series.get("id") or tournament.get("serie_id"):
+        return "s" + str(series.get("id") or tournament["serie_id"])
+    return "t" + str(tournament["id"]) if tournament.get("id") else ""
+
+
+def event_name(tournament, series, league):
+    league_name, season = name(league), name(series.get("full_name"))
+    if league_name and season and normalized(league_name) not in normalized(season):
+        return f"{league_name} {season}"
+    return season or league_name or name(tournament, "Турнир CS2")
+
+
+def parse_tournament(raw):
+    series, league = raw.get("serie") or {}, raw.get("league") or {}
+    tier = TIERS.get(raw.get("tier"))
+    if not tier or not raw.get("id"):
+        return None
+    return {
+        "id": group_id(raw, series), "event": event_name(raw, series, league), "tier": tier,
+        "starts": timestamp(raw.get("begin_at")), "ends": timestamp(raw.get("end_at")),
+        "stage_id": str(raw["id"]),
+        "teams": [{"id": str(team["id"]), "name": name(team, "Команда")}
+                  for team in raw.get("teams") or [] if team.get("id")],
+    }
+
+
 def score_for(rows, team_ids, score_key):
     by_id = {str(row.get("team_id") or row.get("id")): row.get(score_key) for row in rows}
     values = [by_id.get(team_id) for team_id in team_ids]
@@ -77,28 +110,33 @@ def score_for(rows, team_ids, score_key):
 
 def parse_panda(raw):
     starts = timestamp(raw.get("begin_at") or raw.get("scheduled_at"))
-    teams = [side.get("opponent") for side in raw.get("opponents", [])]
-    if not starts or len(teams) != 2 or any(not team or not team.get("id") for team in teams):
+    if not starts:
         return None
+    teams = [side.get("opponent") or {} for side in raw.get("opponents") or []][:2]
+    teams.extend({} for _ in range(2 - len(teams)))
     stream = next((item.get("raw_url") for item in raw.get("streams_list", [])
                    if (item.get("raw_url") or "").startswith("https://")), None)
     tournament = raw.get("tournament") or {}
     league = raw.get("league") or {}
     series = raw.get("serie") or {}
-    event = name(series.get("full_name")) or name(league) or name(tournament, "Турнир CS2")
+    event = event_name(tournament, series, league)
     stage = name(tournament)
-    ids = [str(team["id"]) for team in teams]
+    ids = [str(team.get("id") or "") for team in teams]
     games = [{"id": str(game["id"]), "number": game.get("position") or index,
               "name": name(game.get("map"))}
              for index, game in enumerate(raw.get("games", []), 1) if game.get("id")]
     games.sort(key=lambda game: game["number"])
     return {
         "id": "p" + str(raw["id"]), "starts": starts, "teams": [
-            {"id": key, "name": name(team, "Команда")} for key, team in zip(ids, teams)
+            {"id": key, "name": name(team, "Команда" if key else "Соперник уточняется")}
+            for key, team in zip(ids, teams)
         ],
         "event": event, "stage": stage if normalized(stage) != normalized(event) else "",
+        "event_alias": name(series.get("full_name")) or name(league) or name(tournament, "Турнир CS2"),
+        "tournament": group_id(tournament, series), "stage_id": str(tournament.get("id") or ""),
+        "tier": TIERS.get(tournament.get("tier")),
         "bo": raw.get("number_of_games"), "status": STATUS.get(raw.get("status"), "scheduled"),
-        "stream": stream, "scores": score_for(raw.get("results", []), ids, "score"),
+        "stream": stream, "scores": score_for(raw.get("results") or [], ids, "score") if all(ids) else None,
         "winner": str(raw["winner_id"]) if raw.get("winner_id") else None,
         "games": games,
         "sources": {"PandaScore": "https://pandascore.co/"},
@@ -153,6 +191,43 @@ class Feeds:
         return await self.fixtures("past", sort="-begin_at", **{
             "filter[opponent_id]": team_id, "range[begin_at]": lower_bound,
         })
+
+    async def tournaments(self, status, **params):
+        page = 1
+        while True:
+            rows = await self.panda("/csgo/tournaments/" + status, **{
+                "filter[videogame_title]": "cs-2", "filter[tier]": "s,a,b",
+                "page[size]": 100, "page[number]": page, **params,
+            })
+            yield rows
+            if len(rows) < 100:
+                return
+            page += 1
+
+    async def valve_rankings(self, year):
+        directory = "https://api.github.com/repos/ValveSoftware/counter-strike_regional_standings/contents/live"
+        try:
+            entries = await self.session.request("GitHub", f"{directory}/{year}")
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            entries = []
+        files = [entry for entry in entries if entry["name"].startswith("standings_global_")]
+        if not files:
+            entries = await self.session.request("GitHub", f"{directory}/{year - 1}")
+            files = [entry for entry in entries if entry["name"].startswith("standings_global_")]
+        if not files:
+            return {}
+        latest = max(files, key=lambda entry: entry["name"])
+        contents = await self.session.text("Valve", latest["download_url"])
+        ranks = {}
+        for line in contents.splitlines():
+            fields = [field.strip() for field in line.strip().split("|")]
+            if len(fields) >= 5 and fields[1].isdigit() and fields[3]:
+                rank = int(fields[1])
+                if key := normalized(fields[3]):
+                    ranks.setdefault(key, rank)
+        return ranks
 
     async def games(self, match_id):
         return await self.panda(f"/csgo/matches/{match_id[1:]}/games")

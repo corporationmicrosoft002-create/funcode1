@@ -4,8 +4,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from bot import Bot
-from feeds import parse_panda
+from bot import Bot, COMMANDS, iso
+from feeds import parse_panda, parse_tournament
 from messages import day_window
 
 
@@ -26,6 +26,7 @@ def fixture(start, status="running"):
         "opponents": [{"opponent": {"id": 10, "name": "Northstar"}},
                       {"opponent": {"id": 20, "name": "Redline"}}],
         "league": {"name": "Test Cup"},
+        "tournament": {"id": 30, "tier": "s"},
         "games": [{"id": 100, "position": 1, "map": {"name": "Mirage"}},
                   {"id": 101, "position": 2, "map": {"name": "Ancient"}},
                   {"id": 102, "position": 3, "map": {"name": "Nuke"}}],
@@ -53,8 +54,6 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot(None, "test")
         self.bot.tg = CaptureTelegram()
         self.addCleanup(self.bot.db.connection.close)
-        from bot import iso
-
         self.stamp = int(time.time())
         self.match = parse_panda(fixture(iso(self.stamp)))
         self.bot.db.save_match(self.match)
@@ -89,15 +88,13 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(restarted.tg.messages), 42)
 
     async def test_schedule_and_reminder(self):
-        from bot import iso
-
         self.match = parse_panda(fixture(iso(self.stamp + 600), "not_started"))
         self.bot.db.save_match(self.match)
         _, begin, end = day_window(self.stamp, self.bot.zone, 0)
         offset = int(self.match["starts"] >= end)
         agenda, buttons = self.bot.agenda(self.bot.zone, offset)
         self.assertIn("Test Cup", agenda)
-        self.assertEqual(buttons[0][0]["callback_data"], "match:p42")
+        self.assertEqual(buttons[1][0]["callback_data"], "match:p42")
         self.bot.db.chat("1", self.bot.zone)
         self.bot.db.subscribe("1", "remind", "p42", self.stamp)
         with patch("bot.asyncio.sleep", return_value=None):
@@ -108,6 +105,32 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.dispatch()
         self.assertEqual(len(self.bot.tg.messages), 2)
         self.assertIn("Скоро", self.bot.tg.messages[-1][1])
+
+    async def test_catalog_and_personal_timezone(self):
+        statuses = {"s": "Tier 1", "b": "Tier 2", "c": None}
+        start = "2026-12-11T22:30:00Z"
+        for number, (tier, label) in enumerate(statuses.items()):
+            raw = fixture(start, "not_started")
+            raw.update(id=42 + number, tournament={"id": 30 + number, "tier": tier},
+                       league={"name": f"Test Cup {tier}"})
+            record = parse_panda(raw)
+            self.bot.db.save_match(record)
+            self.assertEqual(record["tier"], label[-1] if label else None)
+        self.bot.stages = [parse_tournament({"id": 31, "tier": "b", "name": "Tier 2 Cup",
+                                            "teams": [{"id": 99, "name": "Team with no fixture"}]})]
+        stamp = parse_panda(fixture("2026-12-11T20:00:00Z"))["starts"]
+        with patch("bot.now", return_value=stamp):
+            agenda, _ = self.bot.agenda("UTC", tier="2")
+            self.assertIn("Test Cup b", agenda)
+            self.assertNotIn("Test Cup s", agenda)
+            self.assertNotIn("Test Cup c", agenda)
+            agenda, _ = self.bot.agenda("Asia/Qyzylorda")
+            self.assertIn("03:30", agenda)
+            await self.bot.list_teams("1", "UTC", "Team with no fixture")
+            self.assertIn("Ближайшие матчи пока не объявлены", self.bot.tg.messages[-1][1])
+            await self.bot.list_tournaments("1", "UTC", "Tier 2 Cup")
+            self.assertIn("Team with no fixture", self.bot.tg.messages[-1][1])
+        self.assertEqual(len(COMMANDS), 18)
 
 
 if __name__ == "__main__":
