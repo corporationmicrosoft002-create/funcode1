@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: cs2-telegram-bot
+    runtime: python
+    region: frankfurt
+    plan: free
+    autoDeployTrigger: "off"
+    buildCommand: python -m pip install --no-cache-dir -r requirements.txt && python -m unittest -v
+    startCommand: python -u bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cs2-telegram-data
+          property: connectionString
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+
+databases:
+  - name: cs2-telegram-data
+    plan: free
+    region: frankfurt
+    ipAllowList: []

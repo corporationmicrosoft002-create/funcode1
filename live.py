@@ -1,0 +1,170 @@
+from html import escape
+import json
+import logging
+import time
+
+from feeds import ApiError, SIDES, name, score_for
+from messages import map_message, round_message, title, versus
+
+
+LOG = logging.getLogger(__name__)
+
+
+def ids_for(match):
+    return [team["id"] for team in match["teams"]]
+
+
+def collect_game(raw):
+    game = raw.get("game") or {}
+    winner = raw.get("winner") or game.get("winner") or {}
+    winner_id = raw.get("winner_id") or game.get("winner_id") or winner.get("id")
+    return {"id": str(raw.get("id") or game.get("id") or ""),
+            "number": raw.get("position"), "name": name(raw.get("map")),
+            "winner": str(winner_id) if winner_id else None}
+
+
+class Live:
+    def __init__(self, db, feeds):
+        self.db = db
+        self.feeds = feeds
+
+    def round(self, match, game, state, number, scores, winner, outcome=""):
+        self.db.event(match["id"], game["number"] * 1000 + number, int(time.time()),
+                      round_message(match, state["name"], number, scores, winner, outcome))
+
+    def frame(self, match, frame):
+        frame = frame.get("payload", frame)
+        game_data = frame.get("game") or {}
+        game_id = str(game_data.get("id") or "")
+        if not game_id or not all(isinstance(frame.get(side), dict) for side in SIDES):
+            return None
+        game = next((item for item in match["games"] if item["id"] == game_id), None)
+        if game is None:
+            return None
+        ids = ids_for(match)
+        scores = score_for([frame[side] for side in SIDES], ids, "round_score")
+        if scores is None:
+            return None
+        state = self.db.round_state(game_id)
+        if state.get("finished"):
+            return None
+        map_name = name(frame.get("map"), state.get("name") or game.get("name") or f'Карта {game["number"]}')
+        last = state.get("scores", [0, 0])
+        delta = [new - old for new, old in zip(scores, last)]
+        winner_id = str(game_data.get("winner_id"))
+        finished = bool(game_data.get("finished") and winner_id in ids)
+        if scores == last and not finished and state.get("name") == map_name:
+            return None
+        if min(delta) < 0:
+            return None
+        state["name"] = map_name
+        if delta in ([1, 0], [0, 1]):
+            if state.get("gap"):
+                state.setdefault("pending", []).append((sum(scores), scores, delta.index(1)))
+            else:
+                self.round(match, game, state, sum(scores), scores, delta.index(1))
+        elif sum(delta) > 1:
+            state["gap"] = True
+        state["scores"] = scores
+        if finished:
+            state.update(winner=ids.index(winner_id), finished=True)
+        self.db.save_round_state(game_id, state)
+        return game if state.get("finished") else None
+
+    async def backfill(self, match, game, state):
+        try:
+            rounds = await self.feeds.rounds(game["id"])
+        except ApiError as exc:
+            LOG.warning("Раунды карты %s: %s", game["id"], exc)
+            return
+        ids = ids_for(match)
+        last = [0, 0]
+        for row in sorted(rounds, key=lambda row: row.get("round_number") or row.get("round") or 0):
+            sides = [row.get(side) for side in SIDES]
+            scores = score_for(sides, ids, "round_score") if all(isinstance(side, dict) for side in sides) else None
+            if not scores:
+                continue
+            delta = [new - old for new, old in zip(scores, last)]
+            if delta in ([1, 0], [0, 1]):
+                self.round(match, game, state, sum(scores), scores, delta.index(1), row.get("outcome"))
+            last = scores
+
+    def summaries(self, match):
+        series = [0, 0]
+        finished = []
+        for game in match["games"]:
+            state = self.db.round_state(game["id"])
+            if not state.get("finished"):
+                break
+            if state.get("gap") and not state.get("backfilled"):
+                break
+            series[state["winner"]] += 1
+            finished.append(state)
+            final = bool(match["bo"] and max(series) > match["bo"] // 2)
+            final = final or bool(match["status"] == "finished" and match["scores"] == series)
+            upcoming = next((item["name"] for item in match["games"]
+                             if item["number"] == game["number"] + 1), "")
+            self.db.event(match["id"], game["number"] * 1000 + 999, int(time.time()),
+                          map_message(match, finished, state, series, final, upcoming))
+            if final:
+                self.db.set_meta("final:" + match["id"], "1")
+                break
+
+    async def complete(self, match, game, state, *, force_backfill=False):
+        if (state.get("gap") or force_backfill) and not state.get("backfilled"):
+            await self.backfill(match, game, state)
+            for number, scores, winner in state.pop("pending", []):
+                self.round(match, game, state, number, scores, winner)
+            self.db.save_round_state(game["id"], {**state, "backfilled": True})
+        self.summaries(match)
+
+    async def watch(self, match_id):
+        try:
+            from websockets.exceptions import WebSocketException
+        except ImportError:
+            LOG.error("Для live-трансляции установи websockets из requirements.txt.")
+            return
+        try:
+            async with self.feeds.frames(match_id) as socket:
+                async for message in socket:
+                    if not isinstance(message, str):
+                        continue
+                    frame = json.loads(message)
+                    match = self.db.match(match_id)
+                    if isinstance(frame, dict) and match:
+                        game = self.frame(match, frame)
+                        if game:
+                            await self.complete(match, game, self.db.round_state(game["id"]))
+        except (WebSocketException, OSError, TimeoutError, ValueError) as exc:
+            LOG.info("Поток %s закрыт (%s).", match_id, type(exc).__name__)
+
+    async def sync_finished(self, match):
+        if self.db.get_meta("final:" + match["id"]):
+            return
+        try:
+            raws = await self.feeds.games(match["id"])
+        except ApiError as exc:
+            LOG.info("Детали карт %s: %s", match["id"], exc)
+            raws = []
+        ids = ids_for(match)
+        games = {game["id"]: game for game in match["games"]}
+        for raw in raws:
+            game = collect_game(raw)
+            saved = games.get(game["id"])
+            scores = score_for(raw.get("rounds_score") or [], ids, "score")
+            if not saved or game["winner"] not in ids or scores is None:
+                continue
+            state = self.db.round_state(game["id"])
+            if state.get("finished") and not state.get("gap"):
+                continue
+            state.update(name=game["name"] or saved["name"] or f'Карта {saved["number"]}',
+                         finished=True, scores=scores, winner=ids.index(game["winner"]))
+            self.db.save_round_state(game["id"], state)
+            await self.complete(match, saved, state, force_backfill=True)
+        self.summaries(match)
+        if not self.db.get_meta("final:" + match["id"]) and match["scores"] and match["winner"] in ids:
+            winner = match["teams"][ids.index(match["winner"])]["name"]
+            self.db.event(match["id"], 999_999, int(time.time()),
+                          f"🏆 <b>GG! {escape(winner)} выигрывает серию</b>\n"
+                          f'<b>{versus(match["scores"])}</b> · {title(match)}')
+            self.db.set_meta("final:" + match["id"], "1")

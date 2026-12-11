@@ -1,0 +1,8 @@
+entrypoint = "bot.py"
+run = "python bot.py"
+modules = ["python-3.12"]
+
+[deployment]
+build = ["sh", "-c", "python -m pip install --no-cache-dir -r requirements.txt"]
+run = ["python", "bot.py"]
+deploymentTarget = "vm"
