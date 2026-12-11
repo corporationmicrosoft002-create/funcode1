@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from feeds import ApiError, Feeds, HttpClient, normalized, parse_panda, teams_key
 from live import Live, collect_game
 from messages import day_window, local_time, preview, status_line, title, versus
-from storage import Database
+from storage import Database, WorkerAlreadyRunning
 
 
 LOG = logging.getLogger("cs2")
@@ -94,6 +94,7 @@ class Bot:
         self.delivery_after = 0
         self.panda_after = 0
         self.gg_after = 0
+        self.logged_panda_sync = False
 
     def matches(self, days=7):
         return self.db.matches(now() - 86400, now() + days * 86400)
@@ -108,6 +109,7 @@ class Bot:
         panda_due = self.feeds.panda_key and self.panda_after <= stamp
         if panda_due:
             try:
+                synced = 0
                 for page in (1, 2, 3):
                     raws = await self.feeds.panda("/csgo/matches", sort="begin_at", **{
                         "range[begin_at]": iso(begin) + "," + iso(end),
@@ -123,10 +125,14 @@ class Bot:
                             match.update(gg_id=old["gg_id"], stars=old.get("stars", 0))
                             match["sources"].update(old["sources"])
                         self.db.save_match({**match, "updated": stamp})
+                        synced += 1
                     if len(raws) < 100:
                         break
                 self.db.set_meta("panda_sync", stamp)
                 self.panda_after = stamp + 55
+                if not self.logged_panda_sync:
+                    LOG.info("Расписание PandaScore обновлено: %s матчей.", synced)
+                    self.logged_panda_sync = True
             except ApiError as exc:
                 LOG.warning("Расписание: %s", exc)
                 self.panda_after = stamp + max(exc.retry_after, 120)
@@ -609,17 +615,27 @@ async def main(token, check):
         me = await Telegram(session, token).call("getMe", {})
         print("Telegram @" + me["username"])
     else:
-        bot = Bot(session, token)
         loop = asyncio.get_running_loop()
         server = None
+        bot = None
+        main_task = asyncio.current_task()
         if port := os.getenv("PORT"):
             server = await asyncio.start_server(health, "0.0.0.0", int(port), limit=8192)
-        task = asyncio.create_task(bot.run())
         handles_term = os.name != "nt"
         if handles_term:
-            loop.add_signal_handler(signal.SIGTERM, task.cancel)
+            loop.add_signal_handler(signal.SIGTERM, main_task.cancel)
         try:
-            await task
+            for attempt in range(51):
+                try:
+                    bot = Bot(session, token)
+                    break
+                except WorkerAlreadyRunning:
+                    if server is None or attempt == 50:
+                        raise
+                    if attempt == 0:
+                        LOG.info("Ждём остановки предыдущего экземпляра.")
+                    await asyncio.sleep(2)
+            await bot.run()
         except asyncio.CancelledError:
             LOG.info("Бот остановлен.")
         finally:
@@ -628,7 +644,8 @@ async def main(token, check):
             if server is not None:
                 server.close()
                 await server.wait_closed()
-            bot.db.connection.close()
+            if bot is not None:
+                bot.db.connection.close()
 
 
 async def health(reader, writer):

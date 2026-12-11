@@ -37,6 +37,10 @@ SCHEMA = (
 )
 
 
+class WorkerAlreadyRunning(RuntimeError):
+    pass
+
+
 class Database:
     def __init__(self, url, path):
         self.postgres = bool(url)
@@ -61,7 +65,7 @@ class Database:
     def acquire_worker_lock(self):
         if not self.connection.execute("SELECT pg_try_advisory_lock(3127935217551)").fetchone()[0]:
             self.connection.close()
-            raise RuntimeError("В этой базе уже запущен экземпляр бота.")
+            raise WorkerAlreadyRunning("В этой базе уже запущен экземпляр бота.")
 
     def run(self, statement, *args):
         if not self.postgres:
