@@ -4,6 +4,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from getpass import getpass
 from hashlib import sha256
+from hmac import compare_digest
 from html import escape
 import json
 import logging
@@ -22,6 +23,7 @@ from storage import Database, WorkerAlreadyRunning
 
 
 LOG = logging.getLogger("cs2")
+WEBHOOK_PATH = "/telegram"
 COMMANDS = (
     ("start", "Открыть меню"), ("today", "Матчи сегодня"), ("tomorrow", "Матчи завтра"),
     ("upcoming", "Матчи на ближайшие 7 дней"), ("live", "Матчи в эфире"), ("results", "Результаты"),
@@ -29,6 +31,9 @@ COMMANDS = (
     ("team", "Найти команду"), ("follow", "Следить за матчем"), ("unfollow", "Остановить трансляцию"),
     ("subscribe", "Подписаться на команду или турнир"), ("subscriptions", "Мои подписки"),
     ("reminders", "Мои напоминания"), ("timezone", "Часовой пояс"), ("settings", "Настройки"),
+    ("next", "Ближайший матч"), ("yesterday", "Вчерашние результаты"),
+    ("featured", "Главные матчи дня"), ("rank", "Место команды в рейтинге Valve"),
+    ("sources", "Источники матчей и рейтинга"), ("status", "Статус источников и обновлений"),
     ("help", "Список команд"),
 )
 HELP = "🎮 <b>Матчи CS2</b>\n\n" + "\n".join(f"/{key} — {label}" for key, label in COMMANDS)
@@ -105,6 +110,8 @@ class Bot:
         self.logged_panda_sync = False
         self.stages = json.loads(self.db.get_meta("tournament_catalog") or "[]")
         self.ranks = json.loads(self.db.get_meta("valve_ranks") or "{}")
+        self.webhook_ready = False
+        self.webhook_lock = asyncio.Lock()
 
     def matches(self, days=7, *, past=1):
         return self.db.matches(now() - past * 86400, now() + days * 86400)
@@ -222,9 +229,12 @@ class Bot:
             _, _, end = day_window(stamp, zone, 6)
             matches = self.db.matches(stamp, end)
         else:
-            date, begin, end = day_window(stamp, zone, int(mode))
+            date, begin, end = day_window(stamp, zone, -1 if mode == "yesterday" else int(mode))
             heading = f"📅 <b>Матчи CS2 · {date:%d.%m}</b>"
             matches = self.db.matches(begin, end)
+            if mode == "yesterday":
+                heading = f"🏁 <b>Результаты · {date:%d.%m}</b>"
+                matches = [match for match in matches if match["status"] == "finished"]
         matches = [match for match in matches if tier_matches(match, tier)]
         prefix = f"day:{mode}"
         rows = [tier_buttons(prefix, tier)] if navigation else []
@@ -251,7 +261,7 @@ class Bot:
             )
             lines.append(f'\n{STATUSES[match["status"]]} <b>{title(match)}</b>{score}\n'
                          + status_line(match, zone) + label)
-            if mode == "results" and (maps := self.saved_map_results(match)):
+            if mode in ("results", "yesterday") and (maps := self.saved_map_results(match)):
                 lines.append("🗺 " + " · ".join(maps))
             if navigation:
                 rows.append([button("📋 " + " vs ".join(team["name"] for team in match["teams"])[:48],
@@ -273,7 +283,9 @@ class Bot:
                 result = await load()
             except ApiError as exc:
                 LOG.info("Статистика: %s", exc)
-                return []
+                if exc.status not in (403, 404):
+                    return []
+                result = []
             cache[key] = (now(), result)
             cache.move_to_end(key)
             while len(cache) > limit:
@@ -490,6 +502,54 @@ class Bot:
         body = "\n\n".join(match_line(match, zone) for match in visible) or "Подходящих матчей пока нет."
         await self.tg.send(chat, f"{heading}\n\n{body}", rows)
 
+    async def highlights(self, chat, zone, *, featured=False, query=""):
+        stamp = now()
+        _, _, end = day_window(stamp, zone, 0 if featured else 6)
+        key = normalized(query)
+        matches = [match for match in self.db.matches(stamp - (86400 if featured else 0), end)
+                   if tier_matches(match, "all")
+                   and (match["status"] == "live" and featured or
+                        match["status"] == "scheduled" and match["starts"] >= stamp)
+                   and (not key or any(key in name for name in teams_key(match)))]
+        if featured:
+            _, begin, _ = day_window(stamp, zone, 0)
+            matches = sorted((match for match in matches if match["starts"] >= begin),
+                             key=lambda match: (match["tier"], -match.get("stars", 0), match["starts"]))[:3]
+        else:
+            matches = matches[:1]
+        heading = "🔥 <b>Главные матчи дня</b>" if featured else "⏭ <b>Ближайший матч</b>"
+        body = "\n\n".join(match_line(match, zone) for match in matches) or "Подходящие матчи пока не объявлены."
+        rows = [[button("📋 " + " vs ".join(team["name"] for team in match["teams"])[:48],
+                        "match:" + match["id"])] for match in matches]
+        await self.tg.send(chat, heading + "\n\n" + body, rows)
+
+    async def rankings(self, chat, query):
+        _, teams = self.catalogs()
+        ranked = find_named(teams.values(), query, "name")
+        rows = [(self.ranks[normalized(team["name"])], team) for team in ranked
+                if normalized(team["name"]) in self.ranks]
+        rows.sort(key=lambda row: row[0])
+        visible = rows[:10]
+        if visible:
+            body = "\n".join(f'<b>#{rank}</b> · {escape(team["name"])}' for rank, team in visible)
+        elif query and (rank := self.ranks.get(normalized(query))):
+            body = f"<b>#{rank}</b> · {escape(query[:100])}"
+        else:
+            body = "В опубликованном рейтинге нет подходящих команд." if self.ranks else "Рейтинг ещё не загружен."
+        buttons = [[button(team["name"][:58], "team:" + team["id"])] for _, team in visible]
+        await self.tg.send(chat, "🏅 <b>Рейтинг Valve</b>\n\n" + body + "\n\nПоиск: /rank Vitality", buttons)
+
+    async def data_status(self, chat, zone):
+        lines = ["📡 <b>Статус данных</b>"]
+        for label, key in (
+            ("Расписание PandaScore", "panda_sync"), ("Каталог турниров", "tournament_sync"),
+            ("Рейтинг Valve", "valve_sync"),
+        ):
+            value = self.db.get_meta(key)
+            stamp = local_time(int(value), zone).strftime("%d.%m · %H:%M") if value else "ещё нет данных"
+            lines.append(f"{label} · {stamp}")
+        await self.tg.send(chat, "\n".join(lines))
+
     async def settings(self, chat):
         zone, minutes, digest = self.db.chat(chat, self.zone)
         label = "Выключить афишу" if digest else "Включить афишу"
@@ -606,7 +666,11 @@ class Bot:
         if not message:
             return
         if callback:
-            await self.tg.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
+            try:
+                await self.tg.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
+            except ApiError as exc:
+                if exc.status != 400:
+                    raise
         if message["chat"]["type"] != "private":
             return
         chat = str(message["chat"]["id"])
@@ -623,11 +687,23 @@ class Bot:
             await self.tg.send(chat, HELP, menu=MENU)
             if command == "/start" and not self.db.get_meta("zone_chosen:" + chat):
                 await self.timezone_menu(chat, zone)
-        elif command in ("/today", "/tomorrow", "/upcoming", "/live", "/results"):
+        elif command in ("/today", "/tomorrow", "/upcoming", "/live", "/results", "/yesterday"):
             kind = {"/today": "0", "/tomorrow": "1"}.get(command, command[1:])
             await self.tg.send(chat, *self.agenda(zone, mode=kind))
         elif command == "/tournament":
             await self.list_tournaments(chat, zone, argument)
+        elif command in ("/next", "/featured"):
+            await self.highlights(chat, zone, featured=command == "/featured", query=argument)
+        elif command == "/rank":
+            await self.rankings(chat, argument)
+        elif command == "/status":
+            await self.data_status(chat, zone)
+        elif command == "/sources":
+            await self.tg.send(chat, '📊 <b>Источники</b>\n'
+                                     '<a href="https://pandascore.co/">PandaScore</a> · матчи и турниры\n'
+                                     '<a href="https://github.com/ValveSoftware/counter-strike_regional_standings">'
+                                     'Valve Regional Standings</a> · рейтинг команд\n'
+                                     'Tier 1 = S. Tier 2 = A и B по PandaScore.')
         elif command in ("/teams", "/team"):
             await self.list_teams(chat, zone, argument)
         elif command in ("/match", "/follow"):
@@ -783,7 +859,20 @@ class Bot:
     async def cleanup(self):
         self.db.prune(now())
 
-    async def run(self):
+    async def webhook_update(self, data):
+        async with self.webhook_lock:
+            key = str(data["update_id"])
+            if self.db.sent("telegram_webhook", key):
+                return
+            try:
+                await self.update(data)
+            except ApiError as exc:
+                if exc.status not in (400, 403):
+                    raise
+                LOG.info("Обновление Telegram: %s", exc)
+            self.db.mark_sent("telegram_webhook", key, now())
+
+    async def run(self, webhook_url="", webhook_secret=""):
         for attempt in range(4):
             try:
                 me = await self.tg.call("getMe", {})
@@ -802,13 +891,24 @@ class Bot:
             LOG.warning("Меню команд: %s", exc)
         if not self.feeds.panda_key:
             LOG.info("PANDASCORE_TOKEN отсутствует. Сводки реальных раундов недоступны.")
+        if webhook_url:
+            await self.tg.call("setWebhook", {
+                "url": webhook_url, "secret_token": webhook_secret, "max_connections": 1,
+                "allowed_updates": ["message", "callback_query"],
+            })
+            self.webhook_ready = True
+            LOG.info("Вебхук Telegram подключён.")
         tasks = [asyncio.create_task(self.background(job, delay)) for job, delay in (
             (self.fixture_cycle, 15), (self.catalog_cycle, 300),
             (self.dispatch, 3), (self.live_cycle, 5), (self.cleanup, 86400),
         )]
         try:
-            await self.poll()
+            if webhook_url:
+                await asyncio.Event().wait()
+            else:
+                await self.poll()
         finally:
+            self.webhook_ready = False
             tasks.extend(task for _, task in self.watches.values())
             for task in tasks:
                 task.cancel()
@@ -833,9 +933,17 @@ async def main(token, check):
         loop = asyncio.get_running_loop()
         server = None
         bot = None
+        external_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+        webhook_url = external_url + WEBHOOK_PATH if external_url.startswith("https://") else ""
+        webhook_secret = sha256(("telegram-webhook:" + token).encode()).hexdigest() if webhook_url else ""
         main_task = asyncio.current_task()
         if port := os.getenv("PORT"):
-            server = await asyncio.start_server(health, "0.0.0.0", int(port), limit=8192)
+            async def serve(reader, writer):
+                await health(reader, writer, bot, webhook_secret)
+
+            server = await asyncio.start_server(serve, "0.0.0.0", int(port), limit=8192)
+        elif webhook_url:
+            raise RuntimeError("Для вебхука нужен PORT.")
         handles_term = os.name != "nt"
         if handles_term:
             loop.add_signal_handler(signal.SIGTERM, main_task.cancel)
@@ -850,7 +958,7 @@ async def main(token, check):
                     if attempt == 0:
                         LOG.info("Ждём остановки предыдущего экземпляра.")
                     await asyncio.sleep(2)
-            await bot.run()
+            await bot.run(webhook_url, webhook_secret)
         except asyncio.CancelledError:
             LOG.info("Бот остановлен.")
         finally:
@@ -863,12 +971,14 @@ async def main(token, check):
                 bot.db.connection.close()
 
 
-async def health(reader, writer):
+async def health(reader, writer, bot=None, webhook_secret=""):
     try:
         headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4)
         parts = headers.split(b"\r\n", 1)[0].split()
         if len(parts) == 3 and parts[0] in (b"GET", b"HEAD") and parts[1] in (b"/", b"/health"):
             status, body = b"200 OK", b"OK\n"
+        elif len(parts) == 3 and parts[:2] == [b"POST", WEBHOOK_PATH.encode()]:
+            status, body = await receive_webhook(headers, reader, bot, webhook_secret)
         else:
             status, body = b"404 Not Found", b"Not found\n"
         writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Type: text/plain\r\nContent-Length: "
@@ -879,6 +989,33 @@ async def health(reader, writer):
         pass
     finally:
         writer.close()
+
+
+async def receive_webhook(headers, reader, bot, secret):
+    fields = {}
+    for line in headers.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        fields[name.lower()] = value.strip()
+    supplied = fields.get(b"x-telegram-bot-api-secret-token", b"")
+    if not secret or not compare_digest(secret.encode(), supplied):
+        return b"403 Forbidden", b"Forbidden\n"
+    if bot is None or not bot.webhook_ready:
+        return b"503 Service Unavailable", b"Starting\n"
+    try:
+        length = int(fields.get(b"content-length", b"0"))
+        if length < 1 or length > 128 * 1024:
+            return b"400 Bad Request", b"Invalid body\n"
+        payload = json.loads(await asyncio.wait_for(reader.readexactly(length), timeout=5))
+        if not isinstance(payload, dict) or type(payload.get("update_id")) is not int:
+            return b"400 Bad Request", b"Invalid update\n"
+    except (ValueError, TimeoutError, asyncio.IncompleteReadError):
+        return b"400 Bad Request", b"Invalid update\n"
+    try:
+        await bot.webhook_update(payload)
+    except Exception as exc:
+        LOG.warning("Вебхук Telegram: %s", type(exc).__name__)
+        return b"503 Service Unavailable", b"Retry\n"
+    return b"200 OK", b"OK\n"
 
 
 if __name__ == "__main__":

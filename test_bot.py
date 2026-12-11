@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from pathlib import Path
 import tempfile
@@ -5,7 +6,7 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from bot import Bot, COMMANDS, iso
+from bot import Bot, COMMANDS, iso, receive_webhook
 from feeds import ApiError, Feeds, parse_panda, parse_tournament
 from messages import day_window
 
@@ -131,7 +132,20 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Ближайшие матчи пока не объявлены", self.bot.tg.messages[-1][1])
             await self.bot.list_tournaments("1", "UTC", "Tier 2 Cup")
             self.assertIn("Team with no fixture", self.bot.tg.messages[-1][1])
-        self.assertEqual(len(COMMANDS), 18)
+        self.assertEqual(len(COMMANDS), 24)
+
+    async def test_webhook_authenticates_and_acknowledges_retries_once(self):
+        self.bot.webhook_ready = True
+        payload = b'{"update_id":11,"message":{"text":"/status","chat":{"id":1,"type":"private"}}}'
+        headers = (b"POST /telegram HTTP/1.1\r\nX-Telegram-Bot-Api-Secret-Token: secret\r\n"
+                   b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n")
+        for secret, expected in (("invalid", b"403 Forbidden"), ("secret", b"200 OK"), ("secret", b"200 OK")):
+            reader = asyncio.StreamReader()
+            reader.feed_data(payload)
+            code, _ = await receive_webhook(headers, reader, self.bot, secret)
+            self.assertEqual(code, expected)
+        self.assertEqual(len(self.bot.tg.messages), 1)
+        self.assertIn("Статус данных", self.bot.tg.messages[0][1])
 
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()

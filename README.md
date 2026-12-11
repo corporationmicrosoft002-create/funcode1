@@ -37,6 +37,8 @@ python bot.py
 
 `/today`, `/tomorrow`, `/upcoming`, `/live` и `/results` поддерживают отдельные фильтры Tier 1 и Tier 2. Уровни берутся из меток PandaScore: S — Tier 1, A и B — Tier 2. `/tournament` открывает каталог турниров, а `/teams` — каталог их участников, включая команды без ближайших игр. Для карточки команды бот показывает место в официальном рейтинге Valve, если находит её в списке. `/help` показывает все команды.
 
+На Render Telegram доставляет команды по HTTPS-вебхуку, чтобы входящее сообщение могло разбудить бесплатный сервис. Первый ответ после простоя приходит с задержкой. Если переносишь того же бота с Render на локальный опрос Telegram, сначала отключи вебхук через Bot API с параметром `drop_pending_updates=false`.
+
 Работает один процесс. Трансляции подключаются только для выбранных матчей, до четырёх одновременно. Бот не сохраняет полные пакеты трансляции, видео или демки. События и завершённые матчи удаляются через семь дней. Если матч пропал из live-источника, бот запрашивает подтверждённые раунды после карты, когда они доступны.
 
 Источники — [PandaScore](https://developers.pandascore.co/docs/plan-reference), [GGScore](https://ggscore.net/docs/schedule). Справка по хостингу — [Replit Deployments](https://docs.replit.com/features/publishing/deployment-types), [Replit Database](https://docs.replit.com/features/data-and-storage/sql-database).
