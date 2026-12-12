@@ -1,4 +1,3 @@
-from datetime import datetime
 from hashlib import sha256
 from hmac import compare_digest, digest
 from time import time
@@ -8,6 +7,22 @@ from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, Field
 
 from feeds import normalized
+
+
+WIN_REASONS = {
+    "ct_win_elimination": "eliminated", "t_win_elimination": "eliminated",
+    "ct_win_time": "timeout", "ct_win_defuse": "defused", "t_win_bomb": "exploded",
+}
+GSI_STATUS_LABELS = {
+    "waiting_for_map": "Ожидаем начало карты.",
+    "waiting_for_scoreboard": "Ожидаем счёт и названия команд из игры.",
+    "team_names_mismatch": "Названия команд в игре отличаются от карточки матча.",
+    "unexpected_map": "Игра передаёт другую карту, пока текущая не завершена.",
+    "score_went_backwards": "Игра передала более ранний счёт. Ожидаем обновление.",
+    "awaiting_final_score": "Ожидаем подтверждение финального счёта карты.",
+    "waiting_for_next_map": "Ожидаем следующую карту.",
+    "stale": "Давно не было данных от игрового клиента.",
+}
 
 
 class OwnMatch(BaseModel):
@@ -65,59 +80,97 @@ def ingest_gsi(bot, match, payload, api_key):
         token.encode(), match_token(api_key, match["id"]).encode()
     ):
         raise HTTPException(401, "Invalid game token")
-    provider = payload.get("provider")
-    game_map = payload.get("map")
-    if not isinstance(provider, dict) or provider.get("appid") != 730 or not isinstance(game_map, dict):
+    if match["status"] not in ("scheduled", "live"):
         return
-    round_data = payload.get("round")
+    provider = payload.get("provider")
+    if not isinstance(provider, dict) or provider.get("appid") != 730:
+        return
+    stamp = int(time())
+    packet_time = provider.get("timestamp")
+    if type(packet_time) is not int or not 0 < packet_time <= stamp + 60:
+        packet_time = None
+    gsi = match.get("gsi", {})
+    prior_packet_time = gsi.get("packet_time", 0)
+    if packet_time is not None and packet_time < prior_packet_time:
+        return
+    game_map = payload.get("map")
+    original = match.copy()
+    with bot.db.atomic():
+        status = apply_game_state(bot, match, game_map, payload.get("round"), stamp)
+        if (match != original or status != gsi.get("status") or stamp - gsi.get("received_at", 0) >= 5
+                or packet_time is not None and packet_time > prior_packet_time):
+            match["gsi"] = {"status": status, "received_at": stamp,
+                            "packet_time": packet_time or prior_packet_time}
+            bot.db.save_match(match)
+
+
+def apply_game_state(bot, match, game_map, round_data, stamp):
+    if not isinstance(game_map, dict):
+        return "waiting_for_map"
     round_data = round_data if isinstance(round_data, dict) else {}
     phase = game_map.get("phase")
     label = game_map.get("name")
-    if phase not in ("live", "gameover") or not isinstance(label, str) or not label.strip():
-        return
+    if phase not in ("live", "freezetime", "halftime", "intermission", "gameover"):
+        return "waiting_for_map"
+    if not isinstance(label, str) or not label.strip():
+        return "waiting_for_map"
     sides = (game_map.get("team_ct"), game_map.get("team_t"))
     if not all(isinstance(side, dict) and isinstance(side.get("name"), str)
                and type(side.get("score")) is int and 0 <= side["score"] <= 100 for side in sides):
-        return
+        return "waiting_for_scoreboard"
     names = [normalized(team["name"]) for team in match["teams"]]
     if {normalized(side["name"]) for side in sides} != set(names):
-        return
+        return "team_names_mismatch"
     side_indices = [names.index(normalized(side["name"])) for side in sides]
     scores = [0, 0]
     for index, side in zip(side_indices, sides):
         scores[index] = side["score"]
-    map_name = label.split("/")[-1].removeprefix("de_")[:100]
-    if not map_name or match["status"] == "finished":
-        return
+    map_name = label.split("/")[-1].casefold().removeprefix("de_")[:100].replace("_", " ").strip().title()
+    if not map_name:
+        return "waiting_for_map"
     for game in match["games"]:
         state = bot.db.round_state(game["id"])
         if not state.get("finished"):
             break
-        if state.get("name") == map_name:
-            update_series(bot, match, state["updated"])
-            return
+        if normalized(state.get("name") or "") == normalized(map_name):
+            return "waiting_for_next_map"
     else:
-        return
-    if state.get("name", map_name) != map_name:
-        return
+        return "finished"
+    if normalized(state.get("name") or map_name) != normalized(map_name):
+        return "unexpected_map"
     last = state.get("scores", [0, 0])
     delta = [new - prior for new, prior in zip(scores, last)]
     if min(delta) < 0:
-        return
+        return "score_went_backwards"
     finished = phase == "gameover" and max(scores) >= 13 and scores[0] != scores[1]
+    status = "awaiting_final_score" if phase == "gameover" and not finished else "receiving"
     if state and scores == last and not finished:
-        return
-    stamp = int(time())
+        return status
     state.update(name=map_name, scores=scores, updated=stamp)
-    if delta in ([1, 0], [0, 1]):
-        winner = delta.index(1)
-        bomb = round_data.get("bomb")
-        reason = bomb if bomb in ("defused", "exploded") else ""
-        bot.live.round(match, game, state, sum(scores), scores, winner, reason, happened=stamp, source="CS2 GSI")
+    if min(delta) == 0 < max(delta):
+        winner = delta.index(max(delta))
+        rounds = game_map.get("round_wins")
+        rounds = rounds if isinstance(rounds, dict) else {}
+        for points in range(last[winner] + 1, scores[winner] + 1):
+            round_score = scores.copy()
+            round_score[winner] = points
+            number = sum(round_score)
+            result = rounds.get(str(number))
+            reason = WIN_REASONS.get(result, "") if isinstance(result, str) else ""
+            bomb = round_data.get("bomb")
+            if not reason and points == scores[winner] and round_data.get("phase") == "over":
+                reason = bomb if bomb in ("defused", "exploded") else ""
+            bot.live.round(match, game, state, number, round_score, winner, reason, happened=stamp,
+                           source="CS2 GSI", recovered=max(delta) > 1)
+    elif min(delta) > 0:
+        state["missing_rounds"] = state.get("missing_rounds", 0) + sum(delta)
     if finished:
         state.update(finished=True, winner=int(scores[1] > scores[0]))
     bot.db.save_round_state(game["id"], state)
     update_series(bot, match, stamp)
+    if match["status"] == "finished":
+        return "finished"
+    return "waiting_for_next_map" if finished else status
 
 
 def update_series(bot, match, stamp):
@@ -129,4 +182,13 @@ def update_series(bot, match, stamp):
         winner = match["teams"][int(series[1] > series[0])]["id"]
         match.update(status="finished", ends=stamp, winner=winner)
     bot.live.summaries(match)
-    bot.db.save_match(match)
+
+
+def connection_status(match, stamp):
+    gsi = match.get("gsi", {})
+    received = gsi.get("received_at")
+    if match["status"] == "finished":
+        return "finished", received
+    if not received:
+        return "waiting_for_client", None
+    return ("stale" if stamp - received > 90 else gsi["status"]), received

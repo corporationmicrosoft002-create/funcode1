@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 import json
 import logging
+from time import time
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -13,7 +14,7 @@ from starlette.requests import ClientDisconnect
 
 from catalog import tier_matches
 from feeds import normalized
-from own_source import OwnMatch, gsi_config, ingest_gsi, register_match
+from own_source import OwnMatch, connection_status, gsi_config, ingest_gsi, register_match
 
 
 Tier = Literal["all", "1", "2"]
@@ -27,17 +28,21 @@ def utc(timestamp):
 
 
 def match_card(bot, match):
-    return {
+    card = {
         "id": match["id"], "teams": match["teams"], "tournament_id": match.get("tournament") or match["id"],
         "tournament": match["event"], "tier": match.get("tier"), "best_of": match["bo"],
         "status": match["status"], "starts_at": utc(match["starts"]), "ends_at": utc(match.get("ends")),
         "scores": bot.live.series_score(match), "winner_team_id": match.get("winner"),
         "updated_at": utc(match.get("provider_updated") or match.get("updated")),
     }
+    if match["id"].startswith("o-"):
+        status, received = connection_status(match, int(time()))
+        card["ingestion"] = {"status": status, "last_packet_at": utc(received)}
+    return card
 
 
 def create_app(get_bot, webhook_secret, api_key, public_url=""):
-    app = FastAPI(title="CS2 Matches API", version="1.0.0", redoc_url=None)
+    app = FastAPI(title="CS2 Matches API", version="1.1.0", redoc_url=None)
     bearer = HTTPBearer(auto_error=False)
 
     async def data(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -129,6 +134,7 @@ def create_app(get_bot, webhook_secret, api_key, public_url=""):
                 "scores": item["scores"], "final_score_confirmed": item["finished"] and item["scores"] is not None,
                 "winner_team_id": match["teams"][item["winner"]]["id"] if item["winner"] is not None else None,
                 "updated_at": utc(item["updated"] or match.get("provider_updated")),
+                "missing_rounds": item["missing_rounds"],
             } for item in states],
         }
 

@@ -248,6 +248,58 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(own.tg.messages), len(events))
             self.assertIn("GG!", own.tg.messages[-1][1])
 
+    async def test_gsi_recovers_only_proven_rounds_and_rejects_stale_and_incomplete_scores(self):
+        async with self.api_client() as client:
+            root = "/v1/own/matches"
+            entry = {"slug": "gap-test", "tournament": "Test Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "1", "best_of": 1, "starts_at": iso(self.stamp)}
+            response = await client.post(root, json=entry)
+            self.assertEqual(response.json()["ingestion"]["status"], "waiting_for_client")
+            path = root + "/o-gap-test"
+            config = (await client.get(path + "/config")).text
+            token = config.split('"token" "')[1].split('"')[0]
+            api_path = "/v1/matches/o-gap-test"
+
+            async def packet(scores, phase="live", clock=0, opponent="Redline"):
+                response = await client.post(path + "/gsi", json={
+                    "auth": {"token": token}, "provider": {"appid": 730, "timestamp": self.stamp + clock},
+                    "map": {"name": "de_mirage", "phase": phase, "team_ct": {"name": "Northstar", "score": scores[0]},
+                            "team_t": {"name": opponent, "score": scores[1]},
+                            "round_wins": {"2": "ct_win_elimination"}},
+                })
+                self.assertEqual(response.status_code, 204)
+
+            await packet([0, 0], opponent="Team B")
+            result = (await client.get(api_path)).json()
+            self.assertEqual(result["status"], "scheduled")
+            self.assertEqual(result["ingestion"]["status"], "team_names_mismatch")
+            with patch.object(self.bot.db, "save_match", side_effect=RuntimeError("interrupted write")):
+                with self.assertRaises(RuntimeError):
+                    await packet([3, 0], phase="freezetime", clock=1)
+            self.assertEqual((await client.get(api_path + "/events")).json()["items"], [])
+            self.assertEqual((await client.get(api_path)).json()["status"], "scheduled")
+            await packet([3, 0], phase="freezetime", clock=1)
+            await packet([3, 0], phase="freezetime", clock=1)
+            events = (await client.get(api_path + "/events")).json()["items"]
+            self.assertEqual([event["scores"] for event in events], [[1, 0], [2, 0], [3, 0]])
+            self.assertTrue(all(event["recovered"] for event in events))
+            self.assertEqual(events[1]["win_reason"], "eliminated")
+            await packet([7, 6], phase="gameover", clock=2)
+            await packet([13, 8], phase="gameover", clock=-1)
+            result = (await client.get(api_path)).json()
+            self.assertEqual(result["status"], "live")
+            self.assertEqual(result["ingestion"]["status"], "awaiting_final_score")
+            maps = (await client.get(api_path + "/maps")).json()["items"]
+            self.assertEqual(maps[0]["scores"], [7, 6])
+            self.assertFalse(maps[0]["final_score_confirmed"])
+            self.assertEqual(maps[0]["missing_rounds"], 10)
+            await packet([13, 8], phase="gameover", clock=3)
+            await packet([13, 8], phase="gameover", clock=3)
+            events = (await client.get(api_path + "/events")).json()["items"]
+            self.assertEqual(len(events), 4)
+            self.assertEqual(events[-1]["type"], "series_finished")
+            self.assertEqual(events[-1]["scores"], [13, 8])
+
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()
         session.request = AsyncMock(side_effect=ApiError("GitHub", 403))

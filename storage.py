@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import sqlite3
 from pathlib import Path
@@ -47,6 +48,7 @@ class Database:
         self.url = url
         self.path = path
         self.match_scope = " AND substr(id, 1, 2)='o-'" if own_source_only else ""
+        self.in_transaction = False
         self.connection = self.connect()
         if self.postgres:
             self.acquire_worker_lock()
@@ -89,10 +91,33 @@ class Database:
         try:
             return self.connection.execute(statement, args)
         except (psycopg.OperationalError, psycopg.InterfaceError):
-            self.connection.close()
-            self.connection = self.connect()
-            self.acquire_worker_lock()
+            if self.in_transaction:
+                raise
+            self.reconnect()
             return self.connection.execute(statement, args)
+
+    def reconnect(self):
+        self.connection.close()
+        self.connection = self.connect()
+        self.acquire_worker_lock()
+
+    @contextmanager
+    def atomic(self):
+        if self.postgres:
+            self.in_transaction = True
+            try:
+                with self.connection.transaction():
+                    yield
+            finally:
+                self.in_transaction = False
+            return
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
 
     def match(self, match_id):
         row = self.run("SELECT data FROM matches WHERE id=?" + self.match_scope, match_id).fetchone()

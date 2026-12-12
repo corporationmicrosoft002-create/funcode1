@@ -72,6 +72,7 @@ class Live:
                 "live": bool(scores) and not finished,
                 "series": state.get("series"),
                 "updated": state.get("updated", 0),
+                "missing_rounds": state.get("missing_rounds", 0),
             })
         return result
 
@@ -95,14 +96,15 @@ class Live:
             return None
         return max(candidates, key=sum) if candidates else scores
 
-    def round(self, match, game, state, number, scores, winner, outcome="", *, happened=None, source=""):
+    def round(self, match, game, state, number, scores, winner, outcome="", *, happened=None, source="",
+              recovered=False):
         text = round_message(match, state["name"], number, scores, winner, outcome)
         if source:
             text += f"\nИсточник: {source}"
         self.db.event(match["id"], game["number"] * 1000 + number, happened or int(time.time()), text, {
             "type": "round_finished", "map_number": game["number"], "map_name": state["name"],
             "round_number": number, "scores": scores, "winner_team_id": match["teams"][winner]["id"],
-            "win_reason": outcome or None, "source": source or "PandaScore",
+            "win_reason": outcome or None, "source": source or "PandaScore", "recovered": recovered,
         })
 
     def frame(self, match, frame):

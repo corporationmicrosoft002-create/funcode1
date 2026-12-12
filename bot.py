@@ -21,6 +21,7 @@ from catalog import button, catalog, find_named, match_line, page_items, tier_bu
 from feeds import ApiError, Feeds, HttpClient, normalized, panda_game, parse_panda, parse_tournament, teams_key
 from live import Live, cito_match
 from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
+from own_source import GSI_STATUS_LABELS, connection_status
 from storage import Database, WorkerAlreadyRunning
 
 
@@ -445,6 +446,12 @@ class Bot:
             lines.append(f"Счёт серии · <b>{versus(scores)}</b>")
         lines.extend(map_lines(match, states, include_planned=True) or
                      ["Источник пока не передал счёт или названия карт."])
+        if match["id"].startswith("o-"):
+            diagnostic, _ = connection_status(match, now())
+            if diagnostic in GSI_STATUS_LABELS:
+                lines.append(GSI_STATUS_LABELS[diagnostic])
+            if missing := sum(state["missing_rounds"] for state in states):
+                lines.append(f"Раунды без записи · {missing}")
         if match["status"] == "live" and not any(state["live"] for state in states):
             lines.append("Пораундовые данные для этой карты пока недоступны.")
         stamp = max(match.get("provider_updated", 0), *(state["updated"] for state in states), 0)
