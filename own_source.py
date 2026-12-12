@@ -65,21 +65,26 @@ def match_token(api_key, match_id):
     return digest(api_key.encode(), f"cs2-gsi:{match_id}".encode(), "sha256").hex()
 
 
-def gsi_config(url, api_key, match_id):
+def client_token(api_key, client_id):
+    return digest(api_key.encode(), f"cs2-gsi-client:{client_id}".encode(), "sha256").hex()
+
+
+def gsi_config(url, token):
     return ('"CS2 Matches"\n{\n'
             f'    "uri" "{url}"\n'
             '    "timeout" "5.0"\n    "buffer" "0.2"\n    "throttle" "1.0"\n    "heartbeat" "30.0"\n'
-            f'    "auth" {{ "token" "{match_token(api_key, match_id)}" }}\n'
+            f'    "auth" {{ "token" "{token}" }}\n'
             '    "data" { "provider" "1" "map" "1" "round" "1" }\n}\n')
 
 
-def ingest_gsi(bot, match, payload, api_key):
+def authenticate_gsi(payload, expected_token):
     auth = payload.get("auth")
     token = auth.get("token") if isinstance(auth, dict) else None
-    if not api_key or not isinstance(token, str) or not compare_digest(
-        token.encode(), match_token(api_key, match["id"]).encode()
-    ):
+    if not expected_token or not isinstance(token, str) or not compare_digest(token.encode(), expected_token.encode()):
         raise HTTPException(401, "Invalid game token")
+
+
+def ingest_gsi(bot, match, payload):
     if match["status"] not in ("scheduled", "live"):
         return
     provider = payload.get("provider")

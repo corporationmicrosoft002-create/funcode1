@@ -5,22 +5,29 @@ from hmac import compare_digest
 import json
 import logging
 from time import time
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
 from starlette.requests import ClientDisconnect
 
 from catalog import tier_matches
 from feeds import normalized
-from own_source import OwnMatch, connection_status, gsi_config, ingest_gsi, register_match
+from own_source import (OwnMatch, authenticate_gsi, client_token, connection_status, gsi_config,
+                        ingest_gsi, match_token, register_match)
 
 
 Tier = Literal["all", "1", "2"]
 Status = Literal["scheduled", "live", "finished", "postponed", "cancelled"]
 DAY = 86400
 LOG = logging.getLogger("cs2")
+ClientId = Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9-]{0,35}$")]
+
+
+class ClientBinding(BaseModel):
+    match_id: str | None = None
 
 
 def utc(timestamp):
@@ -42,7 +49,7 @@ def match_card(bot, match):
 
 
 def create_app(get_bot, webhook_secret, api_key, public_url=""):
-    app = FastAPI(title="CS2 Matches API", version="1.1.0", redoc_url=None)
+    app = FastAPI(title="CS2 Matches API", version="1.2.0", redoc_url=None)
     bearer = HTTPBearer(auto_error=False)
 
     async def data(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -208,6 +215,23 @@ def create_app(get_bot, webhook_secret, api_key, public_url=""):
             raise HTTPException(404, "Match not found")
         return match
 
+    def read_client(bot, client_id):
+        saved = bot.db.get_meta("gsi_client:" + client_id)
+        if saved is None:
+            raise HTTPException(404, "Client not registered")
+        return json.loads(saved)
+
+    def client_status(client_id, record):
+        received = record.get("last_packet")
+        return {"id": client_id, "match_id": record.get("match_id"),
+                "online": bool(received and int(time()) - received <= 90), "last_packet_at": utc(received)}
+
+    def config_file(request, endpoint, token, **params):
+        url = request.url_for(endpoint, **params)
+        config = gsi_config(public_url + url.path if public_url else url, token)
+        return PlainTextResponse(config, headers={"Cache-Control": "no-store", "Content-Disposition":
+                                                   'attachment; filename="gamestate_integration_cs2_matches.cfg"'})
+
     @app.post("/v1/own/matches", status_code=201)
     async def add_match(entry: OwnMatch, bot=Depends(data)):
         return match_card(bot, register_match(bot, entry))
@@ -215,16 +239,9 @@ def create_app(get_bot, webhook_secret, api_key, public_url=""):
     @app.get("/v1/own/matches/{match_id}/config", response_class=PlainTextResponse)
     async def download_config(request: Request, match_id: str, bot=Depends(data)):
         find_own_match(bot, match_id)
-        url = request.url_for("receive_game_state", match_id=match_id)
-        config = gsi_config(public_url + url.path if public_url else url, api_key, match_id)
-        return PlainTextResponse(config, headers={"Cache-Control": "no-store", "Content-Disposition":
-                                                   'attachment; filename="gamestate_integration_cs2_matches.cfg"'})
+        return config_file(request, "receive_game_state", match_token(api_key, match_id), match_id=match_id)
 
-    @app.post("/v1/own/matches/{match_id}/gsi", status_code=204, response_class=Response)
-    async def receive_game_state(request: Request, match_id: str):
-        bot = get_bot()
-        if bot is None:
-            raise HTTPException(503, "Starting")
+    async def game_payload(request):
         try:
             raw = bytearray()
             async with asyncio.timeout(5):
@@ -237,8 +254,56 @@ def create_app(get_bot, webhook_secret, api_key, public_url=""):
             raise HTTPException(400, "Invalid game state") from None
         if not isinstance(payload, dict):
             raise HTTPException(400, "Invalid game state")
+        return payload
+
+    @app.post("/v1/own/matches/{match_id}/gsi", status_code=204, response_class=Response)
+    async def receive_game_state(request: Request, match_id: str):
+        bot = get_bot()
+        if bot is None:
+            raise HTTPException(503, "Starting")
+        payload = await game_payload(request)
         match = find_own_match(bot, match_id)
-        ingest_gsi(bot, match, payload, api_key)
+        authenticate_gsi(payload, match_token(api_key, match_id) if api_key else None)
+        ingest_gsi(bot, match, payload)
+        return Response(status_code=204)
+
+    @app.put("/v1/own/clients/{client_id}")
+    async def bind_client(client_id: ClientId, binding: ClientBinding, bot=Depends(data)):
+        if binding.match_id is not None:
+            match = find_own_match(bot, binding.match_id)
+            if match["status"] not in ("scheduled", "live"):
+                raise HTTPException(409, "Match is closed")
+        key = "gsi_client:" + client_id
+        record = json.loads(bot.db.get_meta(key) or "{}")
+        record["match_id"] = binding.match_id
+        bot.db.set_meta(key, json.dumps(record))
+        return client_status(client_id, record)
+
+    @app.get("/v1/own/clients/{client_id}")
+    async def get_client(client_id: ClientId, bot=Depends(data)):
+        return client_status(client_id, read_client(bot, client_id))
+
+    @app.get("/v1/own/clients/{client_id}/config", response_class=PlainTextResponse)
+    async def client_config(request: Request, client_id: ClientId, bot=Depends(data)):
+        read_client(bot, client_id)
+        return config_file(request, "receive_client_state", client_token(api_key, client_id), client_id=client_id)
+
+    @app.post("/v1/own/clients/{client_id}/gsi", status_code=204, response_class=Response)
+    async def receive_client_state(request: Request, client_id: ClientId):
+        bot = get_bot()
+        if bot is None:
+            raise HTTPException(503, "Starting")
+        payload = await game_payload(request)
+        authenticate_gsi(payload, client_token(api_key, client_id) if api_key else None)
+        record = read_client(bot, client_id)
+        provider = payload.get("provider")
+        if isinstance(provider, dict) and provider.get("appid") == 730:
+            stamp = int(time())
+            if stamp - record.get("last_packet", 0) >= 5:
+                record["last_packet"] = stamp
+                bot.db.set_meta("gsi_client:" + client_id, json.dumps(record))
+            if (match_id := record.get("match_id")) and (match := bot.db.match(match_id)):
+                ingest_gsi(bot, match, payload)
         return Response(status_code=204)
 
     return app

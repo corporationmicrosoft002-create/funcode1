@@ -300,6 +300,36 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[-1]["type"], "series_finished")
             self.assertEqual(events[-1]["scores"], [13, 8])
 
+    async def test_persistent_gsi_client_reports_presence_and_only_updates_bound_match(self):
+        async with self.api_client() as client:
+            root = "/v1/own/clients/test-pc"
+            response = await client.put(root, json={})
+            self.assertFalse(response.json()["online"])
+            config = (await client.get(root + "/config")).text
+            token = config.split('"token" "')[1].split('"')[0]
+            payload = {"auth": {"token": token}, "provider": {"appid": 730}, "map": {
+                "phase": "live", "name": "de_mirage", "team_ct": {"name": "Northstar", "score": 1},
+                "team_t": {"name": "Redline", "score": 0},
+            }}
+            self.assertEqual((await client.post(root + "/gsi", json=payload)).status_code, 204)
+            self.assertTrue((await client.get(root)).json()["online"])
+            entry = {"slug": "client-test", "tournament": "Test Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "2", "best_of": 1, "starts_at": iso(self.stamp)}
+            await client.post("/v1/own/matches", json=entry)
+            match_path = "/v1/matches/o-client-test"
+            self.assertEqual((await client.get(match_path)).json()["status"], "scheduled")
+            self.assertEqual((await client.put(root, json={"match_id": "p42"})).status_code, 404)
+            self.assertEqual((await client.put(root, json={"match_id": "o-client-test"})).status_code, 200)
+            self.assertEqual((await client.post("/v1/own/matches/o-client-test/gsi", json=payload)).status_code, 401)
+            self.assertEqual((await client.post(root + "/gsi", json=payload)).status_code, 204)
+            maps = (await client.get(match_path + "/maps")).json()["items"]
+            self.assertEqual(maps[0]["scores"], [1, 0])
+            await client.put(root, json={"match_id": None})
+            payload["map"]["team_ct"]["score"] = 2
+            await client.post(root + "/gsi", json=payload)
+            events = (await client.get(match_path + "/events")).json()["items"]
+            self.assertEqual(len(events), 1)
+
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()
         session.request = AsyncMock(side_effect=ApiError("GitHub", 403))
