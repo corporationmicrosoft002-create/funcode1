@@ -99,7 +99,11 @@ class Live:
         text = round_message(match, state["name"], number, scores, winner, outcome)
         if source:
             text += f"\nИсточник: {source}"
-        self.db.event(match["id"], game["number"] * 1000 + number, happened or int(time.time()), text)
+        self.db.event(match["id"], game["number"] * 1000 + number, happened or int(time.time()), text, {
+            "type": "round_finished", "map_number": game["number"], "map_name": state["name"],
+            "round_number": number, "scores": scores, "winner_team_id": match["teams"][winner]["id"],
+            "win_reason": outcome or None, "source": source or "PandaScore",
+        })
 
     def frame(self, match, frame):
         frame = frame.get("payload", frame)
@@ -180,7 +184,12 @@ class Live:
             upcoming = next((item["name"] for item in match["games"]
                              if item["number"] == game["number"] + 1), "")
             self.db.event(match["id"], game["number"] * 1000 + 999, int(time.time()),
-                          map_message(match, finished, state, series, final, upcoming))
+                          map_message(match, finished, state, series, final, upcoming), {
+                              "type": "series_finished" if final else "map_finished",
+                              "map_number": game["number"], "map_name": state["name"],
+                              "scores": state["scores"], "series_scores": series,
+                              "winner_team_id": match["teams"][state["winner"]]["id"],
+                          })
             if final:
                 self.db.set_meta("final:" + match["id"], "1")
                 break
@@ -303,5 +312,8 @@ class Live:
             winner = match["teams"][ids.index(match["winner"])]["name"]
             self.db.event(match["id"], 999_999, int(time.time()),
                           f"🏆 <b>GG! {escape(winner)} выигрывает серию</b>\n"
-                          f'<b>{versus(confirmed_score)}</b> · {title(match)}')
+                          f'<b>{versus(confirmed_score)}</b> · {title(match)}', {
+                              "type": "series_finished", "series_scores": confirmed_score,
+                              "winner_team_id": match["winner"],
+                          })
             self.db.set_meta("final:" + match["id"], "1")

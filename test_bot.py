@@ -1,4 +1,3 @@
-import asyncio
 from datetime import date
 from pathlib import Path
 import tempfile
@@ -6,7 +5,10 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from bot import Bot, COMMANDS, iso, receive_webhook
+from httpx import ASGITransport, AsyncClient
+
+from api import create_app
+from bot import Bot, COMMANDS, iso
 from feeds import ApiError, Feeds, parse_panda, parse_tournament
 from messages import map_win_rates
 from live import cito_match
@@ -75,7 +77,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 if finished:
                     await self.bot.live.complete(self.match, finished, self.bot.db.round_state(str(game)))
                     self.bot.live.frame(self.match, snapshot)
-            events = self.bot.db.run("SELECT position FROM events ORDER BY position").fetchall()
+            events = self.bot.db.run("SELECT position FROM match_events ORDER BY position").fetchall()
             self.assertEqual(events[-2:], [((index + 1) * 1000 + 13,), ((index + 1) * 1000 + 999,)])
         with patch("bot.asyncio.sleep", return_value=None):
             for _ in range(5):
@@ -139,15 +141,63 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_webhook_authenticates_and_acknowledges_retries_once(self):
         self.bot.webhook_ready = True
         payload = b'{"update_id":11,"message":{"text":"/status","chat":{"id":1,"type":"private"}}}'
-        headers = (b"POST /telegram HTTP/1.1\r\nX-Telegram-Bot-Api-Secret-Token: secret\r\n"
-                   b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n")
-        for secret, expected in (("invalid", b"403 Forbidden"), ("secret", b"200 OK"), ("secret", b"200 OK")):
-            reader = asyncio.StreamReader()
-            reader.feed_data(payload)
-            code, _ = await receive_webhook(headers, reader, self.bot, secret)
-            self.assertEqual(code, expected)
+        async with self.api_client() as client:
+            for secret, expected in (("invalid", 403), ("secret", 200), ("secret", 200)):
+                reply = await client.post("/telegram", content=payload,
+                                          headers={"X-Telegram-Bot-Api-Secret-Token": secret})
+                self.assertEqual(reply.status_code, expected)
         self.assertEqual(len(self.bot.tg.messages), 1)
         self.assertIn("Статус данных", self.bot.tg.messages[0][1])
+
+    def api_client(self):
+        app = create_app(lambda: self.bot, "secret", "api-test-key")
+        return AsyncClient(transport=ASGITransport(app=app), base_url="http://test",
+                           headers={"Authorization": "Bearer api-test-key"})
+
+    async def test_api_serves_tier_filters_and_confirmed_maps_from_shared_database(self):
+        raw = fixture(iso(self.stamp - 60), "finished")
+        raw.update(results=[{"team_id": 10, "score": 1}, {"team_id": 20, "score": 0}])
+        raw["games"][0].update(status="finished", winner={"id": 10})
+        self.bot.db.save_match(parse_panda(raw))
+        self.bot.db.save_round_state("100", {"name": "Mirage", "scores": [7, 6]})
+        async with self.api_client() as client:
+            self.assertEqual((await client.get("/v1/matches", headers={"Authorization": ""})).status_code, 401)
+            self.assertEqual((await client.get("/health")).json(), {"status": "ok", "ready": True})
+            rows = (await client.get("/v1/matches", params={"tier": "1", "team": "northstar",
+                                                            "status": "finished"})).json()
+            self.assertEqual([row["id"] for row in rows["items"]], ["p42"])
+            self.assertEqual((await client.get("/v1/matches?tier=2")).json()["total"], 0)
+            self.assertEqual((await client.get("/v1/matches/missing")).status_code, 404)
+            maps = (await client.get("/v1/matches/p42/maps")).json()
+            self.assertIsNone(maps["items"][0]["scores"])
+            self.assertFalse(maps["items"][0]["final_score_confirmed"])
+            self.bot.db.save_round_state("100", {"name": "Mirage", "scores": [13, 8], "finished": True, "winner": 0})
+            maps = (await client.get("/v1/matches/p42/maps")).json()
+            self.assertEqual(maps["items"][0]["scores"], [13, 8])
+            self.assertTrue(maps["items"][0]["final_score_confirmed"])
+            self.assertEqual((await client.get("/v1/tournaments")).json()["items"][0]["id"], "t30")
+            stats = (await client.get("/v1/teams/10/map-stats")).json()["items"]
+            self.assertEqual(stats, [{"map": "Mirage", "played": 1, "wins": 1, "losses": 0, "win_rate": 1}])
+
+    async def test_api_cursor_delivers_late_round_once_across_restart(self):
+        self.bot.db.run("INSERT INTO events VALUES (?, ?, ?, ?)", "p42", 1007, self.stamp, "Legacy round")
+        restarted = Bot(None, "test")
+        original = self.bot
+        self.bot = restarted
+        self.addCleanup(restarted.db.connection.close)
+        async with self.api_client() as client:
+            path = "/v1/matches/p42/events"
+            page = (await client.get(path)).json()
+            self.assertEqual(page["items"][0]["round_number"], 7)
+            after = page["next_cursor"]
+            for _ in range(2):
+                original.live.round(self.match, self.match["games"][0], {"name": "Mirage"}, 6, [4, 2], 0,
+                                    "defused", happened=self.stamp - 30, source="Cito")
+            newer = (await client.get(path, params={"after": after})).json()
+            self.assertEqual([item["round_number"] for item in newer["items"]], [6])
+            self.assertEqual(newer["items"][0]["win_reason"], "defused")
+            self.assertEqual(newer["items"][0]["winner_team_id"], "10")
+            self.assertEqual((await client.get(path, params={"after": newer["next_cursor"]})).json()["items"], [])
 
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()
@@ -208,7 +258,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_joining_panda_mid_map_does_not_wait_for_map_end(self):
         self.bot.live.frame(self.match, frame(100, "Mirage", [2, 4]))
         self.bot.live.frame(self.match, frame(100, "Mirage", [2, 5]))
-        events = self.bot.db.run("SELECT position FROM events").fetchall()
+        events = self.bot.db.run("SELECT position FROM match_events").fetchall()
         self.assertEqual(events, [(1007,)])
 
     async def test_cito_snapshot_counts_rounds_in_pandascore_team_order(self):
@@ -226,7 +276,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         }]
         self.bot.live.cito_snapshot(self.match, row)
         self.bot.live.cito_snapshot(self.match, row)
-        sent = self.bot.db.run("SELECT position, text FROM events ORDER BY position").fetchall()
+        sent = self.bot.db.run("SELECT position, text FROM match_events ORDER BY position").fetchall()
         self.assertEqual(len(sent), 14)
         self.assertIn("Бомба обезврежена", sent[0][1])
         self.assertIn("Cito", sent[0][1])
@@ -255,7 +305,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         text = await self.bot.map_overview(match, "UTC")
         self.assertIn("Mirage · <b>13:8</b> · победа Northstar", text)
         self.assertEqual(self.bot.feeds.cito.await_args.args, ("/matches/cs2-match-1234/maps",))
-        self.assertEqual(self.bot.db.run("SELECT position FROM events").fetchall(), [])
+        self.assertEqual(self.bot.db.run("SELECT position FROM match_events").fetchall(), [])
 
 
 if __name__ == "__main__":

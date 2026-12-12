@@ -51,6 +51,18 @@ class Database:
             self.acquire_worker_lock()
         for statement in SCHEMA:
             self.run(statement)
+        identity = "BIGSERIAL PRIMARY KEY" if self.postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        self.run(f"""CREATE TABLE IF NOT EXISTS match_events (
+            cursor {identity}, match_id TEXT NOT NULL, position INTEGER NOT NULL,
+            happened BIGINT NOT NULL, text TEXT NOT NULL, payload TEXT,
+            UNIQUE (match_id, position)
+        )""")
+        self.run("CREATE INDEX IF NOT EXISTS match_events_cursor ON match_events(match_id, cursor)")
+        self.run("INSERT INTO match_events (match_id, position, happened, text) "
+                 "SELECT match_id, position, happened, text FROM events "
+                 "WHERE NOT EXISTS (SELECT 1 FROM match_events m "
+                 "WHERE m.match_id=events.match_id AND m.position=events.position) "
+                 "ORDER BY happened, match_id, position ON CONFLICT DO NOTHING")
 
     def connect(self):
         if self.postgres:
@@ -87,7 +99,7 @@ class Database:
 
     def matches(self, start, end):
         return [json.loads(row[0]) for row in self.run(
-            "SELECT data FROM matches WHERE starts>=? AND starts<? ORDER BY starts", start, end
+            "SELECT data FROM matches WHERE starts>=? AND starts<? ORDER BY starts, id", start, end
         )]
 
     def save_match(self, match):
@@ -113,9 +125,16 @@ class Database:
             "SELECT kind, subject FROM subscriptions WHERE chat=? ORDER BY kind, subject", chat
         ).fetchall()
 
-    def event(self, match_id, position, happened, message):
-        self.run("INSERT INTO events VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                 match_id, position, happened, message)
+    def event(self, match_id, position, happened, message, payload):
+        self.run("INSERT INTO match_events (match_id, position, happened, text, payload) VALUES (?, ?, ?, ?, ?) "
+                 "ON CONFLICT (match_id, position) DO UPDATE SET payload=excluded.payload "
+                 "WHERE match_events.payload IS NULL",
+                 match_id, position, happened, message, json.dumps(payload))
+
+    def event_feed(self, match_id, after, limit):
+        return self.run("SELECT cursor, position, happened, text, payload FROM match_events "
+                        "WHERE match_id=? AND cursor>? ORDER BY cursor LIMIT ?",
+                        match_id, after, limit).fetchall()
 
     def sent(self, chat, key):
         return self.run("SELECT 1 FROM sent WHERE chat=? AND key=?", chat, key).fetchone() is not None
@@ -141,9 +160,11 @@ class Database:
 
     def prune(self, now):
         cutoff = now - 7 * 86400
+        history = now - 90 * 86400
         self.run("DELETE FROM sent WHERE sent_at<?", cutoff)
         self.run("DELETE FROM events WHERE happened<?", cutoff)
-        self.run("DELETE FROM round_states WHERE updated<?", cutoff)
+        self.run("DELETE FROM match_events WHERE happened<?", history)
+        self.run("DELETE FROM round_states WHERE updated<?", history)
         self.run("DELETE FROM subscriptions WHERE kind IN ('rounds', 'remind') AND subject IN "
                  "(SELECT id FROM matches WHERE starts<?)", cutoff)
-        self.run("DELETE FROM matches WHERE starts<?", cutoff)
+        self.run("DELETE FROM matches WHERE starts<?", history)

@@ -4,7 +4,6 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from getpass import getpass
 from hashlib import sha256
-from hmac import compare_digest
 from html import escape
 import json
 import logging
@@ -15,6 +14,9 @@ import signal
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from uvicorn import Config, Server
+
+from api import create_app
 from catalog import button, catalog, find_named, match_line, page_items, tier_buttons, tier_matches, tournament_card
 from feeds import ApiError, Feeds, HttpClient, normalized, panda_game, parse_panda, parse_tournament, teams_key
 from live import Live, cito_match
@@ -888,7 +890,7 @@ class Bot:
                 recipients.append((self.channel, 0))
             for chat, since in recipients:
                 events = self.db.run(
-                    "SELECT e.position, e.text FROM events e LEFT JOIN sent s "
+                    "SELECT e.position, e.text FROM match_events e LEFT JOIN sent s "
                     "ON s.chat=? AND s.key=(? || CAST(e.position AS TEXT)) "
                     "WHERE e.match_id=? AND e.happened>=? AND s.key IS NULL ORDER BY e.position LIMIT 10",
                     chat, "event:" + match_id + ":", match_id, since,
@@ -1119,93 +1121,52 @@ async def main(token, check):
     if check:
         me = await Telegram(session, token).call("getMe", {})
         print("Telegram @" + me["username"])
-    else:
-        loop = asyncio.get_running_loop()
-        server = None
-        bot = None
-        external_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-        webhook_url = external_url + WEBHOOK_PATH if external_url.startswith("https://") else ""
-        webhook_secret = sha256(("telegram-webhook:" + token).encode()).hexdigest() if webhook_url else ""
-        main_task = asyncio.current_task()
-        if port := os.getenv("PORT"):
-            async def serve(reader, writer):
-                await health(reader, writer, bot, webhook_secret)
+        return
 
-            server = await asyncio.start_server(serve, "0.0.0.0", int(port), limit=8192)
-        elif webhook_url:
-            raise RuntimeError("Для вебхука нужен PORT.")
-        handles_term = os.name != "nt"
-        if handles_term:
-            loop.add_signal_handler(signal.SIGTERM, main_task.cancel)
-        try:
-            for attempt in range(51):
-                try:
-                    bot = Bot(session, token)
-                    break
-                except WorkerAlreadyRunning:
-                    if server is None or attempt == 50:
-                        raise
-                    if attempt == 0:
-                        LOG.info("Ждём остановки предыдущего экземпляра.")
-                    await asyncio.sleep(2)
-            await bot.run(webhook_url, webhook_secret)
-        except asyncio.CancelledError:
-            LOG.info("Бот остановлен.")
-        finally:
-            if handles_term:
-                loop.remove_signal_handler(signal.SIGTERM)
-            if server is not None:
-                server.close()
-                await server.wait_closed()
-            if bot is not None:
-                bot.db.connection.close()
+    bot = None
+    external_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+    webhook_url = external_url + WEBHOOK_PATH if external_url.startswith("https://") else ""
+    webhook_secret = sha256(("telegram-webhook:" + token).encode()).hexdigest() if webhook_url else ""
+    port = os.getenv("PORT")
+    if webhook_url and not port:
+        raise RuntimeError("Для вебхука нужен PORT.")
+    loop = asyncio.get_running_loop()
+    handles_term = not port and os.name != "nt"
+    if handles_term:
+        loop.add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
 
+    async def run_bot():
+        nonlocal bot
+        for attempt in range(51):
+            try:
+                bot = Bot(session, token)
+                break
+            except WorkerAlreadyRunning:
+                if not port or attempt == 50:
+                    raise
+                if attempt == 0:
+                    LOG.info("Ждём остановки предыдущего экземпляра.")
+                await asyncio.sleep(2)
+        await bot.run(webhook_url, webhook_secret)
 
-async def health(reader, writer, bot=None, webhook_secret=""):
+    tasks = [asyncio.create_task(run_bot())]
+    if port:
+        app = create_app(lambda: bot, webhook_secret, os.getenv("CS2_API_KEY", ""))
+        server = Server(Config(app, host="0.0.0.0", port=int(port), access_log=False, ws="none",
+                               timeout_graceful_shutdown=6))
+        tasks.append(asyncio.create_task(server.serve()))
     try:
-        headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4)
-        parts = headers.split(b"\r\n", 1)[0].split()
-        if len(parts) == 3 and parts[0] in (b"GET", b"HEAD") and parts[1] in (b"/", b"/health"):
-            status, body = b"200 OK", b"OK\n"
-        elif len(parts) == 3 and parts[:2] == [b"POST", WEBHOOK_PATH.encode()]:
-            status, body = await receive_webhook(headers, reader, bot, webhook_secret)
-        else:
-            status, body = b"404 Not Found", b"Not found\n"
-        writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Type: text/plain\r\nContent-Length: "
-                     + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n"
-                     + (b"" if parts and parts[0] == b"HEAD" else body))
-        await writer.drain()
-    except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
-        pass
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
     finally:
-        writer.close()
-
-
-async def receive_webhook(headers, reader, bot, secret):
-    fields = {}
-    for line in headers.split(b"\r\n")[1:]:
-        name, _, value = line.partition(b":")
-        fields[name.lower()] = value.strip()
-    supplied = fields.get(b"x-telegram-bot-api-secret-token", b"")
-    if not secret or not compare_digest(secret.encode(), supplied):
-        return b"403 Forbidden", b"Forbidden\n"
-    if bot is None or not bot.webhook_ready:
-        return b"503 Service Unavailable", b"Starting\n"
-    try:
-        length = int(fields.get(b"content-length", b"0"))
-        if length < 1 or length > 128 * 1024:
-            return b"400 Bad Request", b"Invalid body\n"
-        payload = json.loads(await asyncio.wait_for(reader.readexactly(length), timeout=5))
-        if not isinstance(payload, dict) or type(payload.get("update_id")) is not int:
-            return b"400 Bad Request", b"Invalid update\n"
-    except (ValueError, TimeoutError, asyncio.IncompleteReadError):
-        return b"400 Bad Request", b"Invalid update\n"
-    try:
-        await bot.webhook_update(payload)
-    except Exception as exc:
-        LOG.warning("Вебхук Telegram: %s", type(exc).__name__)
-        return b"503 Service Unavailable", b"Retry\n"
-    return b"200 OK", b"OK\n"
+        if handles_term:
+            loop.remove_signal_handler(signal.SIGTERM)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if bot is not None:
+            bot.db.connection.close()
 
 
 if __name__ == "__main__":
