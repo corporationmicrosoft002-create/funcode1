@@ -90,5 +90,4 @@ def tournament_card(record, zone):
             lines.extend(["", "<b>" + heading + "</b>", *(match_line(row, zone) for row in matches)])
             rows.extend([button("📋 " + " vs ".join(team["name"] for team in row["teams"])[:48],
                                 "match:" + row["id"])] for row in matches)
-    lines.extend(["", "Источник: PandaScore"])
     return "\n".join(lines), rows

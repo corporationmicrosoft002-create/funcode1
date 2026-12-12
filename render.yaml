@@ -17,6 +17,8 @@ services:
         sync: false
       - key: CS2_API_KEY
         generateValue: true
+      - key: CS2_OWN_SOURCE_ONLY
+        value: "1"
 
 databases:
   - name: cs2-telegram-data

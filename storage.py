@@ -42,10 +42,11 @@ class WorkerAlreadyRunning(RuntimeError):
 
 
 class Database:
-    def __init__(self, url, path):
+    def __init__(self, url, path, *, own_source_only=False):
         self.postgres = bool(url)
         self.url = url
         self.path = path
+        self.match_scope = " AND substr(id, 1, 2)='o-'" if own_source_only else ""
         self.connection = self.connect()
         if self.postgres:
             self.acquire_worker_lock()
@@ -94,12 +95,13 @@ class Database:
             return self.connection.execute(statement, args)
 
     def match(self, match_id):
-        row = self.run("SELECT data FROM matches WHERE id=?", match_id).fetchone()
+        row = self.run("SELECT data FROM matches WHERE id=?" + self.match_scope, match_id).fetchone()
         return json.loads(row[0]) if row else None
 
     def matches(self, start, end):
         return [json.loads(row[0]) for row in self.run(
-            "SELECT data FROM matches WHERE starts>=? AND starts<? ORDER BY starts, id", start, end
+            "SELECT data FROM matches WHERE starts>=? AND starts<?" + self.match_scope + " ORDER BY starts, id",
+            start, end
         )]
 
     def save_match(self, match):

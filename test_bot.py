@@ -54,6 +54,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.environment = patch.dict("os.environ", {
             "DATABASE_URL": "", "SQLITE_PATH": str(Path(self.temp.name) / "test.sqlite3"),
             "CHANNEL_CHAT_ID": "", "PANDASCORE_TOKEN": "", "GGSCORE_API_KEY": "", "CITO_API_KEY": "",
+            "CS2_OWN_SOURCE_ONLY": "0",
         })
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -198,6 +199,54 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(newer["items"][0]["win_reason"], "defused")
             self.assertEqual(newer["items"][0]["winner_team_id"], "10")
             self.assertEqual((await client.get(path, params={"after": newer["next_cursor"]})).json()["items"], [])
+
+    async def test_own_source_rounds_feed_telegram_without_external_providers(self):
+        with patch.dict("os.environ", {"CS2_OWN_SOURCE_ONLY": "1", "CITO_API_KEY": "sample",
+                                      "PANDASCORE_TOKEN": "sample", "GGSCORE_API_KEY": "sample"}):
+            own = Bot(None, "test")
+        self.addCleanup(own.db.connection.close)
+        own.tg = self.bot.tg
+        self.bot = own
+        self.assertFalse(any((own.feeds.cito_key, own.feeds.panda_key, own.feeds.gg_key)))
+        self.assertFalse(own.db.match("p42"))
+        async with self.api_client() as client:
+            entry = {"slug": "gsi-test", "tournament": "Local Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "2", "best_of": 3, "starts_at": iso(self.stamp - 5)}
+            own_root = "/v1/own/matches"
+            self.assertEqual((await client.post(own_root, json=entry)).status_code, 201)
+            self.assertEqual((await client.post(own_root, json=entry)).status_code, 409)
+            path = own_root + "/o-gsi-test"
+            config = (await client.get(path + "/config")).text
+            token = config.split('"token" "')[1].split('"')[0]
+            own.db.chat("1", own.zone)
+            own.db.subscribe("1", "rounds", "o-gsi-test", self.stamp - 10)
+            for map_index, name in enumerate(("de_mirage", "de_ancient")):
+                for score in range(1, 14):
+                    phase = "gameover" if score == 13 else "live"
+                    sides = [{"name": "Northstar", "score": score}, {"name": "Redline", "score": 0}]
+                    if score > 12:
+                        sides.reverse()
+                    snapshot = {"auth": {"token": token}, "provider": {"appid": 730}, "map": {
+                        "name": name, "phase": phase, "team_ct": sides[0], "team_t": sides[1],
+                    }}
+                    if not map_index and score == 1:
+                        rejected = {**snapshot, "auth": {"token": "incorrect"}}
+                        self.assertEqual((await client.post(path + "/gsi", json=rejected)).status_code, 401)
+                    self.assertEqual((await client.post(path + "/gsi", json=snapshot)).status_code, 204)
+                await client.post(path + "/gsi", json=snapshot)
+            api_path = "/v1/matches/o-gsi-test"
+            result = (await client.get(api_path)).json()
+            self.assertEqual((result["status"], result["scores"]), ("finished", [2, 0]))
+            events = (await client.get(api_path + "/events")).json()["items"]
+            self.assertEqual(len(events), 28)
+            self.assertEqual(events[13]["type"], "map_finished")
+            self.assertEqual(events[-1]["type"], "series_finished")
+            self.assertTrue(all(event["source"] == "CS2 GSI" for event in events if event["type"] == "round_finished"))
+            with patch("bot.asyncio.sleep", return_value=None):
+                for _ in range(4):
+                    await own.dispatch()
+            self.assertEqual(len(own.tg.messages), len(events))
+            self.assertIn("GG!", own.tg.messages[-1][1])
 
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()

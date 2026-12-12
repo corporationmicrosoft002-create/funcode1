@@ -98,10 +98,14 @@ class Bot:
         self.channel = os.getenv("CHANNEL_CHAT_ID", "").strip()
         self.channel_teams = {normalized(item) if item.strip() != "*" else "*"
                               for item in os.getenv("CHANNEL_TEAMS", "").split(",") if item.strip()}
-        self.db = Database(os.getenv("DATABASE_URL"), os.getenv("SQLITE_PATH", "bot.sqlite3"))
+        self.own_source_only = os.getenv("CS2_OWN_SOURCE_ONLY") == "1"
+        self.db = Database(os.getenv("DATABASE_URL"), os.getenv("SQLITE_PATH", "bot.sqlite3"),
+                           own_source_only=self.own_source_only)
         self.tg = Telegram(session, token)
-        self.feeds = Feeds(session, os.getenv("PANDASCORE_TOKEN"), os.getenv("GGSCORE_API_KEY"),
-                           os.getenv("CITO_API_KEY"))
+        keys = (None, None, None) if self.own_source_only else (
+            os.getenv("PANDASCORE_TOKEN"), os.getenv("GGSCORE_API_KEY"), os.getenv("CITO_API_KEY")
+        )
+        self.feeds = Feeds(session, *keys)
         self.live = Live(self.db, self.feeds)
         self.watches = {}
         self.history = OrderedDict()
@@ -119,6 +123,8 @@ class Bot:
         self.logged_panda_sync = False
         self.stages = json.loads(self.db.get_meta("tournament_catalog") or "[]")
         self.ranks = json.loads(self.db.get_meta("valve_ranks") or "{}")
+        if self.own_source_only:
+            self.stages, self.ranks = [], {}
         self.webhook_ready = False
         self.webhook_lock = asyncio.Lock()
 
@@ -338,6 +344,16 @@ class Bot:
             return result
 
     async def stats(self, match):
+        if match["id"].startswith("o-"):
+            recent = self.db.matches(match["starts"] - 90 * 86400, match["starts"])
+            histories = [[item for item in reversed(recent) if item["status"] == "finished"
+                          and any(side["id"] == team["id"] for side in item["teams"])]
+                         for team in match["teams"]]
+            maps = {item["id"]: [
+                {"name": game["name"], "winner": item["teams"][game["winner"]]["id"]}
+                for game in self.live.map_states(item) if game["finished"] and game["winner"] is not None
+            ] for item in {row["id"]: row for history in histories for row in history}.values()}
+            return histories, maps
         if not self.feeds.panda_key or not match["id"].startswith("p") or not all(
             team["id"] for team in match["teams"]
         ):
@@ -390,7 +406,7 @@ class Bot:
         if status == "scheduled":
             label = "🔕 Убрать напоминание" if ("remind", match_id) in subscriptions else "🔔 Напомнить"
             rows.append([button(label, "toggle:remind:" + match_id)])
-        if status in ("live", "scheduled") and match_id.startswith("p") and all(
+        if status in ("live", "scheduled") and match_id.startswith(("p", "o-")) and all(
             team["id"] for team in match["teams"]
         ):
             label = "⏹ Остановить" if ("rounds", match_id) in subscriptions else "🎙 Следить за матчем"
@@ -553,7 +569,7 @@ class Bot:
                     any(key in normalized(team["name"]) for team in match["teams"]))]
         if action == "follow":
             matches = [match for match in matches if match["status"] in ("live", "scheduled")
-                       and match["id"].startswith("p") and all(team["id"] for team in match["teams"])]
+                       and match["id"].startswith(("p", "o-")) and all(team["id"] for team in match["teams"])]
         matches.sort(key=lambda item: (item["status"] not in ("live", "scheduled"),
                                        abs(item["starts"] - now()) if key else item["starts"]))
         if query and len(matches) == 1 and action == "match":
@@ -608,6 +624,15 @@ class Bot:
 
     async def data_status(self, chat, zone):
         lines = ["📡 <b>Статус данных</b>"]
+        if self.own_source_only:
+            matches = self.matches(8, past=7)
+            lines.append(f"Матчей в своей базе · {len(matches)}")
+            updated = max((item.get("provider_updated", 0) for item in matches if item["status"] != "scheduled"),
+                          default=0)
+            status = local_time(updated, zone).strftime("%d.%m · %H:%M") if updated else "ожидаем данные из игры"
+            lines.append("CS2 GSI · " + status)
+            await self.tg.send(chat, "\n".join(lines))
+            return
         for label, key in (
             ("Расписание PandaScore", "panda_sync"), ("Каталог турниров", "tournament_sync"),
             ("Рейтинг Valve", "valve_sync"),
@@ -788,7 +813,11 @@ class Bot:
         elif command == "/status":
             await self.data_status(chat, zone)
         elif command == "/sources":
-            await self.tg.send(chat, '📊 <b>Источники</b>\n'
+            if self.own_source_only:
+                await self.tg.send(chat, "📊 <b>Источники</b>\nСвоя база матчей · расписание\n"
+                                         "CS2 Game State Integration · счёт и раунды из игры.")
+            else:
+                await self.tg.send(chat, '📊 <b>Источники</b>\n'
                                      '<a href="https://pandascore.co/">PandaScore</a> · матчи и турниры\n'
                                      '<a href="https://citoapi.com/cs2-api/">Cito</a> · раунды при подключённом ключе\n'
                                      '<a href="https://github.com/ValveSoftware/counter-strike_regional_standings">'
@@ -1081,7 +1110,7 @@ class Bot:
                 for command, label in COMMANDS]})
         except ApiError as exc:
             LOG.warning("Меню команд: %s", exc)
-        if not self.feeds.panda_key:
+        if not self.own_source_only and not self.feeds.panda_key:
             LOG.info("PANDASCORE_TOKEN отсутствует. Сводки реальных раундов недоступны.")
         if webhook_url:
             await self.tg.call("setWebhook", {
@@ -1090,10 +1119,10 @@ class Bot:
             })
             self.webhook_ready = True
             LOG.info("Вебхук Telegram подключён.")
-        tasks = [asyncio.create_task(self.background(job, delay)) for job, delay in (
-            (self.fixture_cycle, 15), (self.catalog_cycle, 300),
-            (self.dispatch, 3), (self.live_cycle, 5), (self.cleanup, 86400),
-        )]
+        jobs = [(self.dispatch, 3), (self.cleanup, 86400)]
+        if not self.own_source_only:
+            jobs.extend(((self.fixture_cycle, 15), (self.catalog_cycle, 300), (self.live_cycle, 5)))
+        tasks = [asyncio.create_task(self.background(job, delay)) for job, delay in jobs]
         try:
             if webhook_url:
                 await asyncio.Event().wait()
@@ -1151,7 +1180,7 @@ async def main(token, check):
 
     tasks = [asyncio.create_task(run_bot())]
     if port:
-        app = create_app(lambda: bot, webhook_secret, os.getenv("CS2_API_KEY", ""))
+        app = create_app(lambda: bot, webhook_secret, os.getenv("CS2_API_KEY", ""), external_url)
         server = Server(Config(app, host="0.0.0.0", port=int(port), access_log=False, ws="none",
                                timeout_graceful_shutdown=6))
         tasks.append(asyncio.create_task(server.serve()))

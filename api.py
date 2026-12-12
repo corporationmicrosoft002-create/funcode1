@@ -7,12 +7,13 @@ import logging
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.requests import ClientDisconnect
 
 from catalog import tier_matches
 from feeds import normalized
+from own_source import OwnMatch, gsi_config, ingest_gsi, register_match
 
 
 Tier = Literal["all", "1", "2"]
@@ -35,7 +36,7 @@ def match_card(bot, match):
     }
 
 
-def create_app(get_bot, webhook_secret, api_key):
+def create_app(get_bot, webhook_secret, api_key, public_url=""):
     app = FastAPI(title="CS2 Matches API", version="1.0.0", redoc_url=None)
     bearer = HTTPBearer(auto_error=False)
 
@@ -194,5 +195,44 @@ def create_app(get_bot, webhook_secret, api_key):
             "map": labels[key], "played": played[key], "wins": wins[key], "losses": played[key] - wins[key],
             "win_rate": round(wins[key] / played[key], 4),
         } for key in sorted(played, key=lambda key: (-played[key], key))]}
+
+    def find_own_match(bot, match_id):
+        match = find_match(bot, match_id)
+        if not match_id.startswith("o-"):
+            raise HTTPException(404, "Match not found")
+        return match
+
+    @app.post("/v1/own/matches", status_code=201)
+    async def add_match(entry: OwnMatch, bot=Depends(data)):
+        return match_card(bot, register_match(bot, entry))
+
+    @app.get("/v1/own/matches/{match_id}/config", response_class=PlainTextResponse)
+    async def download_config(request: Request, match_id: str, bot=Depends(data)):
+        find_own_match(bot, match_id)
+        url = request.url_for("receive_game_state", match_id=match_id)
+        config = gsi_config(public_url + url.path if public_url else url, api_key, match_id)
+        return PlainTextResponse(config, headers={"Cache-Control": "no-store", "Content-Disposition":
+                                                   'attachment; filename="gamestate_integration_cs2_matches.cfg"'})
+
+    @app.post("/v1/own/matches/{match_id}/gsi", status_code=204, response_class=Response)
+    async def receive_game_state(request: Request, match_id: str):
+        bot = get_bot()
+        if bot is None:
+            raise HTTPException(503, "Starting")
+        try:
+            raw = bytearray()
+            async with asyncio.timeout(5):
+                async for chunk in request.stream():
+                    if len(raw) + len(chunk) > 32 * 1024:
+                        raise HTTPException(413, "State is too large")
+                    raw.extend(chunk)
+            payload = json.loads(raw)
+        except (ValueError, TimeoutError, ClientDisconnect):
+            raise HTTPException(400, "Invalid game state") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Invalid game state")
+        match = find_own_match(bot, match_id)
+        ingest_gsi(bot, match, payload, api_key)
+        return Response(status_code=204)
 
     return app
