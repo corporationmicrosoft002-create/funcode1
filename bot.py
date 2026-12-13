@@ -1179,7 +1179,7 @@ class Bot:
         cstv = None
         if self.own_source_only:
             jobs.append((self.official_calendar_cycle, 1800))
-            jobs.append((self.official_fixtures.cycle, 300))
+            jobs.append((self.official_fixtures.cycle, 60))
             if os.getenv("CS2_CSTV_ENABLED") == "1":
                 cstv = Cstv(self)
                 jobs.append((cstv.cycle, 25))

@@ -18,6 +18,7 @@ from live import cito_match
 from messages import day_window
 from official_calendar import parse_cct, tournament
 from official_fixtures import OfficialFixtures, parse_blast, parse_pgl, parse_pgl_bracket, parse_public_schedule
+from own_source import OwnMatch
 
 
 class CaptureTelegram:
@@ -511,6 +512,23 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         rows = list(parse_blast(html, event, event["event"]))
         self.assertEqual([(entry.teams, status) for entry, status, _, _ in rows], [(("Northstar", "Redline"), "scheduled")])
 
+    async def test_official_live_series_updates_map_scores_without_inventing_rounds(self):
+        source = OfficialFixtures(self.bot)
+        entry = {"slug": "blast-live", "tournament": "BLAST Premier Test", "teams": ["Northstar", "Redline"],
+                 "tier": "1", "best_of": 3, "starts_at": iso(self.stamp - 60)}
+        async with self.api_client() as client:
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+            match_entry = OwnMatch.model_validate(entry)
+            maps = [("de_mirage", [8, 13]), ("de_ancient", [16, 14])]
+            match_id = "o-blast-live"
+            self.assertEqual(source.save(match_entry, "live", [0, 1], maps[:1], self.stamp), "updated")
+            self.assertEqual(source.save(match_entry, "live", [1, 1], maps, self.stamp + 20), "updated")
+            self.assertIsNone(source.save(match_entry, "live", [0, 1], maps[:1], self.stamp + 30))
+            self.assertEqual(self.bot.db.match(match_id)["scores"], [1, 1])
+            self.assertEqual([row["scores"] for row in self.bot.live.map_states(self.bot.db.match(match_id))],
+                             [[8, 13], [16, 14], None])
+            self.assertEqual(self.bot.db.event_feed(match_id, 0, 10), [])
+
     async def test_cstv_validates_teams_and_scores_across_a_side_swap(self):
         async with self.api_client() as client:
             entry = {"slug": "cstv-test", "tournament": "PGL Major Singapore 2026", "teams": ["G2 Esports", "The One"],
@@ -567,13 +585,40 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(restarted.db.connection.close)
         self.assertEqual(restarted.db.match(match_id)["gsi"]["checkpoint"]["fragment"], 10)
         self.assertFalse(snapshot(restarted, 9, [2, 0]))
-        self.assertTrue(snapshot(restarted, 10, [1, 0]))
+        self.assertFalse(snapshot(restarted, 10, [1, 0]))
         self.assertTrue(snapshot(restarted, 11, [2, 0]))
         self.assertEqual([row[1] for row in restarted.db.event_feed(match_id, 0, 10)], [1001, 1002])
         self.assertTrue(snapshot(restarted, 32, [13, 12], finished=True))
         self.assertEqual(restarted.db.match(match_id)["status"], "live")
         self.assertTrue(snapshot(restarted, 37, [16, 14], finished=True))
         self.assertEqual(restarted.db.match(match_id)["status"], "finished")
+
+    async def test_cstv_relay_handover_needs_stale_primary_and_matching_teams(self):
+        first, backup = ("https://cstv.fragnet.net/" + channel for channel in "ab")
+        match_id = "o-relay-failover"
+        async with self.api_client() as client:
+            entry = {"slug": "relay-failover", "tournament": "PGL Major Singapore 2026",
+                     "teams": ["Natus Vincere", "FURIA"], "tier": "1", "best_of": 3,
+                     "starts_at": iso(self.stamp - 60), "cstv_url": first}
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+        self.assertEqual(list(Cstv(self.bot).candidates()), [first, backup])
+
+        def snapshot(relay, elapsed, fragment, scores, teams=("NAVI", "FURIA")):
+            with patch("cstv.time", return_value=self.stamp + elapsed):
+                return apply_cstv(self.bot, [self.bot.db.match(match_id)], {
+                    "map": "de_mirage", "teams": list(teams), "scores": scores,
+                    "cursor": {"map": "de_mirage", "fragment": fragment, "tick": fragment * 64,
+                               "signup": 0, "protocol": 5},
+                }, relay)
+
+        self.assertTrue(snapshot(first, 0, 100, [1, 0]))
+        self.assertFalse(snapshot(backup, 30, 20, [2, 0]))
+        self.assertFalse(snapshot(first, 40, 100, [1, 0]))
+        self.assertFalse(snapshot(backup, 50, 21, [2, 0], teams=("NAVI", "Vitality")))
+        self.assertTrue(snapshot(backup, 50, 21, [2, 0]))
+        self.assertFalse(snapshot(first, 60, 120, [3, 0]))
+        self.assertEqual(self.bot.db.match(match_id)["gsi"]["checkpoint"]["relay"], backup)
+        self.assertEqual([row[1] for row in self.bot.db.event_feed(match_id, 0, 10)], [1001, 1002])
 
     async def test_cstv_map_change_recovers_terminal_score_only(self):
         match_id = "o-map-change"
@@ -590,9 +635,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bot.db.round_state(match_id + ":1").get("finished"))
         self.assertFalse(self.bot.db.round_state(match_id + ":2"))
         snapshot("de_mirage", [13, 8])
-        snapshot("de_ancient", [0, 0])
+        snapshot("de_ancient", [4, 2])
         self.assertTrue(self.bot.db.round_state(match_id + ":1")["finished"])
         self.assertEqual(self.bot.db.round_state(match_id + ":2")["name"], "Ancient")
+        self.assertEqual(self.bot.db.round_state(match_id + ":2")["missing_rounds"], 6)
         self.assertEqual(self.bot.db.match(match_id)["scores"], [1, 0])
 
     async def test_cct_calendar_preserves_date_ranges_in_tournament_cards(self):

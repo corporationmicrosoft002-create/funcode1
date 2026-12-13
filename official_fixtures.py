@@ -336,6 +336,8 @@ class OfficialFixtures:
         stamp = int(time())
         await self.discover_blast(stamp)
         self.bot.stages = self.calendar()
+        active = {match["tournament"] for match in self.bot.db.matches(stamp - 7 * 3600, stamp + 600)
+                  if match["status"] in ("scheduled", "live")}
         pages = {}
         for event in self.bot.stages:
             if event["starts"] > stamp + 7 * DAY or event["ends"] < stamp - 2 * DAY:
@@ -346,18 +348,26 @@ class OfficialFixtures:
             if stamp >= self.after.get(url, 0) and urlsplit(url).scheme == "https":
                 pages.setdefault(url, []).append(event)
         for url, events in pages.items():
-            self.after[url] = stamp + (300 if any(row["starts"] <= stamp + DAY for row in events) else 1800)
+            if any(row["id"] in active for row in events):
+                delay = 60
+            else:
+                delay = 300 if any(row["starts"] <= stamp + DAY for row in events) else 1800
+            self.after[url] = stamp + delay
         await asyncio.gather(*(self.fetch(url, events, stamp) for url, events in pages.items()))
 
     def save(self, entry, status, scores, maps, stamp):
         starts = int(entry.starts_at.timestamp())
+        needed = entry.best_of // 2 + 1
+        valid_series = (scores is not None and len(scores) == 2
+                        and all(type(point) is int and 0 <= point <= needed for point in scores))
         if status in ("live", "finished") and starts > stamp:
             return None
         if status == "scheduled" and starts < stamp - 7 * 3600:
             return None
-        if status == "finished" and (not scores or any(type(point) is not int or point < 0 for point in scores)
-                                     or max(scores) != entry.best_of // 2 + 1 or scores[0] == scores[1]):
+        if status == "finished" and (not valid_series or max(scores) != needed or scores[0] == scores[1]):
             return None
+        if status == "live" and (not valid_series or max(scores) >= needed):
+            scores = None
         db = self.bot.db
         key = "o-" + entry.slug
         match = db.match(key)
@@ -391,22 +401,38 @@ class OfficialFixtures:
             if status == "finished" and match["status"] != "finished":
                 updated.update(status="finished", scores=scores,
                                winner=updated["teams"][int(scores[1] > scores[0])]["id"])
-            if status == "finished" and updated.get("scores") == scores:
-                games = [dict(game) for game in match["games"]]
-                completed = Counter()
-                for label, points in maps:
-                    if all(type(point) is int for point in points) and cstv_final_score(points):
-                        completed[int(points[1] > points[0])] += 1
-                if [completed[0], completed[1]] != scores or len(maps) != sum(scores):
-                    maps = []
-                for game, (label, points) in zip(games, maps):
-                    map_key = name(label).lower().removeprefix("de_")
-                    if map_key and not game["finished"]:
-                        game.update(name=MAP_LABELS.get(map_key, map_key.capitalize()), scores=points, finished=True,
-                                    winner=updated["teams"][int(points[1] > points[0])]["id"])
-                updated["games"] = games
+            if status == updated["status"] == "live" and not updated.get("cstv_url") and not match.get("gsi"):
+                previous = match.get("scores") or [0, 0]
+                if scores and all(score >= old for score, old in zip(scores, previous)):
+                    updated["scores"] = scores
+            if status in ("live", "finished") and scores and updated.get("scores") == scores:
+                if status == "finished" or not updated.get("cstv_url") and not match.get("gsi"):
+                    self.merge_maps(updated, maps, scores)
             if updated != match:
                 updated["provider_updated"] = stamp
                 db.save_match(updated)
                 return "added" if added else "updated"
             return "added" if added else None
+
+    @staticmethod
+    def merge_maps(match, maps, scores):
+        if len(maps) != sum(scores) or len(maps) > len(match["games"]):
+            return
+        completed = Counter()
+        confirmed = []
+        for label, points in maps:
+            key = name(label).lower().removeprefix("de_")
+            if (not key or len(points) != 2 or not all(type(point) is int and 0 <= point <= 100 for point in points)
+                    or not cstv_final_score(points)):
+                return
+            winner = int(points[1] > points[0])
+            completed[winner] += 1
+            confirmed.append((MAP_LABELS.get(key, key.capitalize()), points, match["teams"][winner]["id"]))
+        if [completed[0], completed[1]] != scores:
+            return
+        games = [dict(game) for game in match["games"]]
+        for game, (label, points, winner) in zip(games, confirmed):
+            if game["finished"] and (game["scores"] != points or normalized(game["name"]) != normalized(label)):
+                return
+            game.update(name=label, scores=points, finished=True, winner=winner)
+        match["games"] = games

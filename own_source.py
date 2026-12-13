@@ -178,6 +178,8 @@ def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, s
     original = match.copy()
     with bot.db.atomic():
         status = apply_game_state(bot, match, game_map, round_data, stamp, source)
+        if checkpoint and status in ("unexpected_map", "score_went_backwards"):
+            return
         if (match != original or status != gsi.get("status") or stamp - gsi.get("received_at", 0) >= 5
                 or packet_time is not None and packet_time > prior_packet_time
                 or gsi.get("source") != source):
@@ -235,7 +237,7 @@ def apply_game_state(bot, match, game_map, round_data, stamp, source):
         if same_map:
             break
         previous_score = state.get("scores")
-        if (source not in ("PGL CSTV", "CSTV") or sum(scores) > 3 or not previous_score
+        if (source not in ("PGL CSTV", "CSTV") or not previous_score
                 or not cstv_final_score(previous_score)):
             return "unexpected_map"
         # A new map confirms the end of the previous one when its last score was already terminal.

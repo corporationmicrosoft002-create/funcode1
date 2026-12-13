@@ -14,6 +14,8 @@ LOG = logging.getLogger("cs2.cstv")
 READER = Path(__file__).with_name("cstv_reader.mjs")
 ALIASES = {"g2esports": "g2", "natusvincere": "navi", "furiaesports": "furia"}
 MAX_RELAYS = 2
+PGL_SINGAPORE_RELAYS = ("https://cstv.fragnet.net/a", "https://cstv.fragnet.net/b")
+RELAY_HANDOVER_SECONDS = 45
 
 
 def team_key(label, match):
@@ -43,16 +45,24 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
         return False
     cursor = snapshot.get("cursor")
     checkpoint = None
+    stamp = int(time())
     if relay and isinstance(cursor, dict) and cursor.get("map") == map_name and all(
         type(cursor.get(key)) is int and cursor[key] >= 0 for key in ("fragment", "tick", "signup", "protocol")
     ):
-        previous = match.get("gsi", {}).get("checkpoint", {})
-        if (previous.get("relay") == relay and all(previous.get(key) == cursor[key]
-                for key in ("map", "signup", "protocol"))
-                and (cursor["tick"], cursor["fragment"]) < (previous["tick"], previous["fragment"])):
-            return False
+        gsi = match.get("gsi", {})
+        previous = gsi.get("checkpoint", {})
+        if previous:
+            if previous.get("relay") != relay:
+                if stamp - previous.get("seen_at", gsi.get("received_at", 0)) < RELAY_HANDOVER_SECONDS:
+                    return False
+            elif all(previous.get(key) == cursor[key] for key in ("map", "signup", "protocol")):
+                position = (cursor["tick"], cursor["fragment"])
+                saved = (previous["tick"], previous["fragment"])
+                final_at_same_tick = snapshot.get("finished") is True and not previous.get("finished")
+                if position < saved or position == saved and not final_at_same_tick:
+                    return False
         checkpoint = {key: cursor[key] for key in ("map", "fragment", "tick", "signup", "protocol")}
-        checkpoint["relay"] = relay
+        checkpoint.update(relay=relay, seen_at=stamp, finished=snapshot.get("finished") is True)
     observed = [team_key(team, match) for team in teams]
     sides = {team_key(team["name"], match): team["name"] for team in match["teams"]}
     round_data = {"source_winner": snapshot.get("winner"), "source_reason": snapshot.get("reason")}
@@ -61,7 +71,7 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
         "team_t": {"name": sides[observed[0]], "score": scores[0]},
         "team_ct": {"name": sides[observed[1]], "score": scores[1]},
     }
-    record_scoreboard(bot, match, game_map, round_data, int(time()), None, source=source, checkpoint=checkpoint)
+    record_scoreboard(bot, match, game_map, round_data, stamp, None, source=source, checkpoint=checkpoint)
     return True
 
 
@@ -75,14 +85,21 @@ class Cstv:
     def candidates(self):
         stamp = int(time())
         groups = {}
+        alternates = []
         matches = self.bot.db.matches(stamp - 7 * 3600, stamp + 181)
         for match in sorted(matches, key=lambda row: (row["status"] != "live", row["starts"], row["id"])):
             if match["status"] in ("scheduled", "live") and (relay := approved_cstv(match.get("cstv_url"))):
                 groups.setdefault(relay, []).append(match)
+                if match["event"] == "PGL Major Singapore 2026" and relay in PGL_SINGAPORE_RELAYS:
+                    backup = PGL_SINGAPORE_RELAYS[int(relay == PGL_SINGAPORE_RELAYS[0])]
+                    if approved_cstv(backup):
+                        alternates.append((backup, match))
+        for backup, match in alternates:
+            groups.setdefault(backup, []).append(match)
         return groups
 
     async def cycle(self):
-        candidates = self.candidates()
+        candidates = list(self.candidates())[:MAX_RELAYS]
         retired = []
         for relay, task in list(self.tasks.items()):
             if relay not in candidates or task.done():
@@ -162,7 +179,7 @@ class Cstv:
                 if isinstance(snapshot, dict) and apply_cstv(self.bot, candidates, snapshot, relay):
                     key = tuple(snapshot["teams"])
                     if key not in announced:
-                        LOG.info("CSTV подключён · %s.", " — ".join(key))
+                        LOG.info("CSTV подключён · %s · %s.", " — ".join(key), relay)
                         announced.add(key)
         finally:
             if parser.returncode is None:
