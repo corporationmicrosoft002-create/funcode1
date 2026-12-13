@@ -69,6 +69,10 @@ def client_token(api_key, client_id):
     return digest(api_key.encode(), f"cs2-gsi-client:{client_id}".encode(), "sha256").hex()
 
 
+def broadcast_token(api_key, match_id):
+    return digest(api_key.encode(), f"cs2-broadcast:{match_id}".encode(), "sha256").hex()
+
+
 def gsi_config(url, token):
     return ('"CS2 Matches"\n{\n'
             f'    "uri" "{url}"\n'
@@ -98,18 +102,39 @@ def ingest_gsi(bot, match, payload):
     prior_packet_time = gsi.get("packet_time", 0)
     if packet_time is not None and packet_time < prior_packet_time:
         return
-    game_map = payload.get("map")
+    record_scoreboard(bot, match, payload.get("map"), payload.get("round"), stamp, packet_time)
+
+
+def ingest_broadcast(bot, match, map_name, scores, finished):
+    if match["status"] not in ("scheduled", "live"):
+        return
+    if match["status"] == "live" and match.get("gsi", {}).get("source", "CS2 GSI") != "OCR трансляции":
+        raise HTTPException(409, "This match already uses another live source")
+    game_map = {
+        "name": map_name, "phase": "gameover" if finished else "live",
+        "team_ct": {"name": match["teams"][0]["name"], "score": scores[0]},
+        "team_t": {"name": match["teams"][1]["name"], "score": scores[1]},
+    }
+    record_scoreboard(bot, match, game_map, None, int(time()), None, source="OCR трансляции")
+
+
+def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, source="CS2 GSI"):
+    gsi = match.get("gsi", {})
+    if match["status"] == "live" and gsi.get("source", source) != source:
+        return
+    prior_packet_time = gsi.get("packet_time", 0)
     original = match.copy()
     with bot.db.atomic():
-        status = apply_game_state(bot, match, game_map, payload.get("round"), stamp)
+        status = apply_game_state(bot, match, game_map, round_data, stamp, source)
         if (match != original or status != gsi.get("status") or stamp - gsi.get("received_at", 0) >= 5
-                or packet_time is not None and packet_time > prior_packet_time):
+                or packet_time is not None and packet_time > prior_packet_time
+                or gsi.get("source") != source):
             match["gsi"] = {"status": status, "received_at": stamp,
-                            "packet_time": packet_time or prior_packet_time}
+                            "packet_time": packet_time or prior_packet_time, "source": source}
             bot.db.save_match(match)
 
 
-def apply_game_state(bot, match, game_map, round_data, stamp):
+def apply_game_state(bot, match, game_map, round_data, stamp, source):
     if not isinstance(game_map, dict):
         return "waiting_for_map"
     round_data = round_data if isinstance(round_data, dict) else {}
@@ -152,7 +177,8 @@ def apply_game_state(bot, match, game_map, round_data, stamp):
     if state and scores == last and not finished:
         return status
     state.update(name=map_name, scores=scores, updated=stamp)
-    if min(delta) == 0 < max(delta):
+    jump = sum(delta)
+    if min(delta) == 0 < max(delta) and (source == "CS2 GSI" or jump <= 3):
         winner = delta.index(max(delta))
         rounds = game_map.get("round_wins")
         rounds = rounds if isinstance(rounds, dict) else {}
@@ -166,9 +192,9 @@ def apply_game_state(bot, match, game_map, round_data, stamp):
             if not reason and points == scores[winner] and round_data.get("phase") == "over":
                 reason = bomb if bomb in ("defused", "exploded") else ""
             bot.live.round(match, game, state, number, round_score, winner, reason, happened=stamp,
-                           source="CS2 GSI", recovered=max(delta) > 1)
-    elif min(delta) > 0:
-        state["missing_rounds"] = state.get("missing_rounds", 0) + sum(delta)
+                           source=source, recovered=max(delta) > 1)
+    elif jump:
+        state["missing_rounds"] = state.get("missing_rounds", 0) + jump
     if finished:
         state.update(finished=True, winner=int(scores[1] > scores[0]))
     bot.db.save_round_state(game["id"], state)

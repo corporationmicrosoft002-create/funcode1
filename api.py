@@ -10,13 +10,13 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool
 from starlette.requests import ClientDisconnect
 
 from catalog import tier_matches
 from feeds import normalized
-from own_source import (OwnMatch, authenticate_gsi, client_token, connection_status, gsi_config,
-                        ingest_gsi, match_token, register_match)
+from own_source import (OwnMatch, authenticate_gsi, broadcast_token, client_token, connection_status, gsi_config,
+                        ingest_broadcast, ingest_gsi, match_token, register_match)
 
 
 Tier = Literal["all", "1", "2"]
@@ -28,6 +28,13 @@ ClientId = Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9-]{0,35}$")]
 
 class ClientBinding(BaseModel):
     match_id: str | None = None
+
+
+class BroadcastScore(BaseModel):
+    map_name: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_ -]+$")
+    scores: tuple[Annotated[int, Field(strict=True, ge=0, le=100)],
+                  Annotated[int, Field(strict=True, ge=0, le=100)]]
+    map_finished: StrictBool = False
 
 
 def utc(timestamp):
@@ -44,12 +51,13 @@ def match_card(bot, match):
     }
     if match["id"].startswith("o-"):
         status, received = connection_status(match, int(time()))
-        card["ingestion"] = {"status": status, "last_packet_at": utc(received)}
+        card["ingestion"] = {"status": status, "last_packet_at": utc(received),
+                             "source": match.get("gsi", {}).get("source")}
     return card
 
 
 def create_app(get_bot, webhook_secret, api_key, public_url=""):
-    app = FastAPI(title="CS2 Matches API", version="1.2.0", redoc_url=None)
+    app = FastAPI(title="CS2 Matches API", version="1.3.0", redoc_url=None)
     bearer = HTTPBearer(auto_error=False)
 
     async def data(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
@@ -235,6 +243,27 @@ def create_app(get_bot, webhook_secret, api_key, public_url=""):
     @app.post("/v1/own/matches", status_code=201)
     async def add_match(entry: OwnMatch, bot=Depends(data)):
         return match_card(bot, register_match(bot, entry))
+
+    @app.get("/v1/own/matches/{match_id}/broadcast/config")
+    async def broadcast_config(match_id: str, response: Response, bot=Depends(data)):
+        match = find_own_match(bot, match_id)
+        response.headers["Cache-Control"] = "no-store"
+        return {"teams": [team["name"] for team in match["teams"]],
+                "worker_token": broadcast_token(api_key, match_id)}
+
+    @app.post("/v1/own/matches/{match_id}/broadcast/score")
+    async def broadcast_score(match_id: str, score: BroadcastScore,
+                              credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+        if not api_key or not credentials or not compare_digest(
+            credentials.credentials.encode(), broadcast_token(api_key, match_id).encode()
+        ):
+            raise HTTPException(401, "Broadcast worker token required")
+        bot = get_bot()
+        if bot is None:
+            raise HTTPException(503, "Starting")
+        match = find_own_match(bot, match_id)
+        ingest_broadcast(bot, match, score.map_name, score.scores, score.map_finished)
+        return {"series_finished": match["status"] == "finished"}
 
     @app.get("/v1/own/matches/{match_id}/config", response_class=PlainTextResponse)
     async def download_config(request: Request, match_id: str, bot=Depends(data)):

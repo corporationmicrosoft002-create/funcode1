@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from api import create_app
 from bot import Bot, COMMANDS, iso
+from broadcast_ocr import ConfirmedReading, HEIGHT, Layout, Score, WIDTH
 from feeds import ApiError, Feeds, parse_panda, parse_tournament
 from messages import map_win_rates
 from live import cito_match
@@ -329,6 +330,58 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await client.post(root + "/gsi", json=payload)
             events = (await client.get(match_path + "/events")).json()["items"]
             self.assertEqual(len(events), 1)
+
+    async def test_broadcast_reads_team_order_and_requires_confirmation(self):
+        layout = Layout({
+            "left_team": [0, 0, 12, 12], "right_team": [12, 0, 12, 12],
+            "left_score": [0, 12, 12, 12], "right_score": [12, 12, 12, 12],
+            "map_name": [24, 0, 12, 12], "final": [24, 12, 12, 12],
+            "teams": [["FURIA"], ["Spirit"]], "maps": ["Mirage"], "final_text": ["Map winner"],
+        })
+        frame = b"\xff" * (WIDTH * HEIGHT)
+        ocr = AsyncMock(side_effect=["Spirit", "FURIA", "Mirage", "6", "7",
+                                    "Spirit", "FURIA", "Mirage", "8", "13", "Map winner"])
+        live_reading = await layout.read(frame, ocr)
+        final_reading = await layout.read(frame, ocr)
+        self.assertEqual(live_reading, Score("Mirage", (7, 6), False))
+        self.assertEqual(final_reading, Score("Mirage", (13, 8), True))
+        self.assertTrue(ocr.await_args_list[0].args[0].startswith(b"P5\n56 56\n"))
+        gate = ConfirmedReading()
+        self.assertFalse(gate.ready(live_reading, 10))
+        self.assertFalse(gate.ready(None, 12))
+        self.assertFalse(gate.ready(live_reading, 14))
+        self.assertTrue(gate.ready(live_reading, 16))
+        gate.sent(live_reading, 16)
+        self.assertFalse(gate.ready(final_reading, 18))
+        self.assertFalse(gate.ready(final_reading, 20))
+        self.assertTrue(gate.ready(final_reading, 90))
+
+    async def test_broadcast_worker_token_is_scoped_and_final_score_is_validated(self):
+        async with self.api_client() as client:
+            entry = {"slug": "ocr-test", "tournament": "Test Cup", "teams": ["FURIA", "Spirit"],
+                     "tier": "1", "best_of": 1, "starts_at": iso(self.stamp)}
+            root = "/v1/own/matches"
+            await client.post(root, json=entry)
+            broadcast = root + "/o-ocr-test/broadcast"
+            config = (await client.get(broadcast + "/config")).json()
+            authorization = {"Authorization": "Bearer " + config["worker_token"]}
+            data = {"map_name": "Mirage", "scores": [0, 0], "map_finished": False}
+            self.assertEqual((await client.post(broadcast + "/score", json=data)).status_code, 401)
+            self.assertEqual((await client.get(broadcast + "/config", headers=authorization)).status_code, 401)
+            await client.post(broadcast + "/score", headers=authorization, json=data)
+            await client.post(broadcast + "/score", headers=authorization, json={**data, "scores": [1, 0]})
+            early = {**data, "scores": [7, 6], "map_finished": True}
+            reply = await client.post(broadcast + "/score", headers=authorization, json=early)
+            self.assertFalse(reply.json()["series_finished"])
+            path = "/v1/matches/o-ocr-test"
+            self.assertFalse((await client.get(path + "/maps")).json()["items"][0]["final_score_confirmed"])
+            final = {**data, "scores": [13, 8], "map_finished": True}
+            self.assertTrue((await client.post(broadcast + "/score", headers=authorization,
+                                               json=final)).json()["series_finished"])
+            await client.post(broadcast + "/score", headers=authorization, json=final)
+            events = (await client.get(path + "/events")).json()["items"]
+            self.assertEqual([event["type"] for event in events], ["round_finished", "series_finished"])
+            self.assertEqual(events[0]["source"], "OCR трансляции")
 
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()

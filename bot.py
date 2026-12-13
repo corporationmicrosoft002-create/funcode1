@@ -634,10 +634,11 @@ class Bot:
         if self.own_source_only:
             matches = self.matches(8, past=7)
             lines.append(f"Матчей в своей базе · {len(matches)}")
-            updated = max((item.get("provider_updated", 0) for item in matches if item["status"] != "scheduled"),
-                          default=0)
-            status = local_time(updated, zone).strftime("%d.%m · %H:%M") if updated else "ожидаем данные из игры"
-            lines.append("CS2 GSI · " + status)
+            last = max((item.get("gsi", {}) for item in matches),
+                       key=lambda item: item.get("received_at", 0), default={})
+            updated = last.get("received_at")
+            status = local_time(updated, zone).strftime("%d.%m · %H:%M") if updated else "ожидаем первый счёт"
+            lines.append((last.get("source") or "Свои источники") + " · " + status)
             await self.tg.send(chat, "\n".join(lines))
             return
         for label, key in (
@@ -822,7 +823,7 @@ class Bot:
         elif command == "/sources":
             if self.own_source_only:
                 await self.tg.send(chat, "📊 <b>Источники</b>\nСвоя база матчей · расписание\n"
-                                         "CS2 Game State Integration · счёт и раунды из игры.")
+                                         "OCR официальных трансляций · счёт с табло.")
             else:
                 await self.tg.send(chat, '📊 <b>Источники</b>\n'
                                      '<a href="https://pandascore.co/">PandaScore</a> · матчи и турниры\n'
