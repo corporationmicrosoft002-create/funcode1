@@ -1,8 +1,8 @@
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
-import sys
 from tempfile import gettempdir
 from time import time
 
@@ -68,11 +68,15 @@ class Cstv:
     async def cycle(self):
         if not self.candidates():
             return
+        import nodejs_wheel
+
+        node_folder = Path(nodejs_wheel.__file__).parent
+        node = node_folder / "node.exe" if os.name == "nt" else node_folder / "bin" / "node"
+        npm = node_folder / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js"
         if not self.ready:
             self.folder.mkdir(parents=True, exist_ok=True)
             setup = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", "import sys; from nodejs_wheel import npm; sys.exit(npm(sys.argv[1:]))",
-                "install", "--prefix", str(self.folder), "--ignore-scripts", "--no-audit", "--no-fund",
+                str(node), str(npm), "install", "--prefix", str(self.folder), "--ignore-scripts", "--no-audit", "--no-fund",
                 "cs2parser@3.1.1", "@bufbuild/protobuf@2.15.0",
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             )
@@ -87,7 +91,7 @@ class Cstv:
             (self.folder / READER.name).write_bytes(READER.read_bytes())
             self.ready = True
         parser = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "nodejs_wheel", "--max-old-space-size=160", str(self.folder / READER.name), RELAY,
+            str(node), "--max-old-space-size=160", str(self.folder / READER.name), RELAY,
             stdout=asyncio.subprocess.PIPE,
         )
         announced = set()

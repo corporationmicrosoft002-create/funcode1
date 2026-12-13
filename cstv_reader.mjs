@@ -1,4 +1,4 @@
-import { DemoReader, EntityMode } from "cs2parser";
+import { createDefaultFetcher, DemoReader, EntityMode } from "cs2parser";
 
 const relay = process.argv[2];
 if (relay !== "https://cstv.fragnet.net/a" && relay !== "https://cstv.fragnet.net/b") {
@@ -30,7 +30,7 @@ reader.gameEvents.on("cs_win_panel_match", () => {
 reader.on("tickend", (tick) => {
     const rules = reader.gameRules;
     if (!mapName || !rules || rules.isWarmup || rules.phase === "unknown") return;
-    const teams = reader.teams.filter((team) => team.teamNumber === 2 || team.teamNumber === 3)
+    const teams = Array.from(reader.teams).filter((team) => team.teamNumber === 2 || team.teamNumber === 3)
         .sort((a, b) => a.teamNumber - b.teamNumber);
     if (teams.length !== 2 || teams.some((team) => !team.clanName || !Number.isInteger(team.score))) return;
     const scores = teams.map((team) => team.score);
@@ -46,22 +46,28 @@ reader.on("tickend", (tick) => {
         scores, finished, winner: recentRound?.winner, reason: recentRound?.reason }));
 });
 
-async function fetchRelay(url, options) {
-    const signal = options?.signal
-        ? AbortSignal.any([options.signal, AbortSignal.timeout(12_000)])
+function requestSignal(signal) {
+    return signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(12_000)])
         : AbortSignal.timeout(12_000);
-    const response = await fetch(url, { ...options, signal });
-    if (new URL(url).pathname.endsWith("/sync") && response.ok) {
-        const payload = await response.clone().json();
+}
+
+const relayFetcher = createDefaultFetcher(relay, { headers: { "User-Agent": "CS2 Matches scoreboard" } });
+const fetcher = {
+    async json(path, signal) {
+        const payload = await relayFetcher.json(path, requestSignal(signal));
         if (typeof payload.rcvage !== "number" || payload.rcvage > 60) {
             throw new Error("Relay inactive");
         }
-    }
-    return response;
-}
+        return payload;
+    },
+    bytes(path, signal) {
+        return relayFetcher.bytes(path, requestSignal(signal));
+    },
+};
 
 try {
-    await reader.parseHttpBroadcast(relay, { fetcher: fetchRelay });
+    await reader.parseHttpBroadcast(relay, { fetcher });
 } catch (error) {
     console.error("CSTV:", error.message);
     process.exitCode = 1;
