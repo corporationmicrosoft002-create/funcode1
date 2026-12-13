@@ -95,7 +95,7 @@ def tournament_card(record, zone):
     if record.get("official_url"):
         rows.append([{"text": "Сайт организатора", "url": record["official_url"]}])
     if not record["matches"] and record.get("official_url"):
-        lines.append("Расписание отдельных матчей ещё не добавлено.")
+        lines.append("Матчи появятся, когда в расписании организатора будут обе команды и время начала.")
     for heading, statuses, reverse in (
         ("Ближайшие матчи", ("scheduled", "live"), False),
         ("Последние результаты", ("finished",), True),

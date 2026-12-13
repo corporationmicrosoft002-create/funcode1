@@ -10,6 +10,9 @@ from own_source import identity
 CCT_CALENDARS = {
     "Europe": "cct-europe.md",
     "South America": "cct-south-america.md",
+    "Challengers Europe": "challengers-europe.md",
+    "Challengers South America": "challengers-south-america.md",
+    "Contenders Europe": "contenders-europe.md",
 }
 CCT_SOURCE = "https://github.com/CCT-CS2/CCT-CS2-2027/blob/main/2027/"
 CCT_RAW = "https://raw.githubusercontent.com/CCT-CS2/CCT-CS2-2027/main/2027/"

@@ -24,6 +24,7 @@ from feeds import ApiError, Feeds, HttpClient, normalized, panda_game, parse_pan
 from live import Live, cito_match
 from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
 from official_calendar import CCT_CALENDARS, CCT_RAW, parse_cct, static_calendar
+from official_fixtures import OfficialFixtures
 from own_source import GSI_STATUS_LABELS, OwnMatch, approved_cstv, connection_status, register_match
 from storage import Database, WorkerAlreadyRunning
 
@@ -130,9 +131,8 @@ class Bot:
         if self.own_source_only:
             self.official_stages = static_calendar()
             self.cct_stages = json.loads(self.db.get_meta("cct_calendar") or "{}")
-            self.stages, self.ranks = self.official_stages + [
-                item for rows in self.cct_stages.values() for item in rows
-            ], {}
+            self.official_fixtures = OfficialFixtures(self)
+            self.stages, self.ranks = self.official_fixtures.calendar(), {}
         self.webhook_ready = False
         self.webhook_lock = asyncio.Lock()
 
@@ -171,7 +171,7 @@ class Bot:
                 continue
             self.db.set_meta("cct_calendar", json.dumps(self.cct_stages))
             self.db.set_meta(key, now())
-        self.stages = self.official_stages + [item for rows in self.cct_stages.values() for item in rows]
+        self.stages = self.official_fixtures.calendar()
         LOG.info("Официальный календарь · %d турниров (%d CCT).",
                  len(self.stages), sum(map(len, self.cct_stages.values())))
 
@@ -863,8 +863,8 @@ class Bot:
             await self.data_status(chat, zone)
         elif command == "/sources":
             if self.own_source_only:
-                await self.tg.send(chat, "📊 <b>Источники</b>\nСвоя база матчей · расписание\n"
-                                         "Календари организаторов · турниры Tier 1 и Tier 2\n"
+                await self.tg.send(chat, "📊 <b>Источники</b>\n"
+                                         "Организаторы · календари Tier 1 и Tier 2, пары и время матчей\n"
                                          "CSTV организаторов · счёт и раунды для подключённых матчей\n"
                                          "OCR официальных трансляций · данные с табло при подключённом потоке.")
             else:
@@ -1179,6 +1179,7 @@ class Bot:
         cstv = None
         if self.own_source_only:
             jobs.append((self.official_calendar_cycle, 1800))
+            jobs.append((self.official_fixtures.cycle, 300))
             if os.getenv("CS2_CSTV_ENABLED") == "1":
                 cstv = Cstv(self)
                 jobs.append((cstv.cycle, 25))

@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import date, datetime
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -15,7 +16,8 @@ from feeds import ApiError, Feeds, parse_panda, parse_tournament
 from messages import map_win_rates
 from live import cito_match
 from messages import day_window
-from official_calendar import parse_cct
+from official_calendar import parse_cct, tournament
+from official_fixtures import OfficialFixtures, parse_blast, parse_pgl, parse_pgl_bracket, parse_public_schedule
 
 
 class CaptureTelegram:
@@ -422,6 +424,92 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         matches = self.bot.db.matches(stamp - 2 * 86400, stamp + 86400)
         ids = [match["id"] for match in matches if match["id"].startswith("o-pgl-singapore-")]
         self.assertEqual(len(ids), 4)
+
+    async def test_official_schedule_moves_existing_tier_two_match_and_ignores_placeholders(self):
+        event = tournament("CCT 2027 Europe Series 1", "2", date(2027, 1, 1), date(2027, 1, 31),
+                           "https://cctour.gg/cs2/")
+        stamp = int(datetime.fromisoformat("2027-01-05T10:00:00+00:00").timestamp())
+        row = {"@type": "SportsEvent", "@id": "first-match", "name": "Opening BO3",
+               "startDate": "2027-01-05T19:00:00+02:00",
+               "competitor": [{"name": "Northstar"}, {"name": "Redline"}]}
+        fake = {**row, "@id": "second-match", "competitor": [{"name": "TBA"}, {"name": "Redline"}]}
+        other = {**row, "@id": "different-event", "superEvent": {"name": "Different Event"}}
+
+        def schedule():
+            payload = {"@type": "SportsEvent", "name": event["event"], "subEvent": [row, fake, other]}
+            return f'<script type="application/ld+json">{json.dumps(payload)}</script>'
+
+        source = OfficialFixtures(self.bot)
+        entries = list(parse_public_schedule(schedule(), event, shared=True))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(source.save(*entries[0], stamp), "added")
+        row["startDate"] = "2027-01-05T21:30:00+02:00"
+        entry = next(parse_public_schedule(schedule(), event, shared=True))
+        self.assertEqual(source.save(*entry, stamp), "updated")
+        self.assertIsNone(source.save(*entry, stamp))
+        cards = [match for match in self.bot.db.matches(stamp, stamp + 86400) if match["tier"] == "2"]
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(datetime.fromtimestamp(cards[0]["starts"]).timestamp(),
+                         datetime.fromisoformat(row["startDate"]).timestamp())
+
+    async def test_pgl_official_schedule_connects_cstv_and_retains_live_data(self):
+        event = tournament("PGL Test", "1", date(2027, 1, 6), date(2027, 1, 8),
+                           "https://www.pglesports.com/cs2/pgl-test/")
+        listing = ('{leftTeam:"Northstar",rightTeam:"Redline",format:"BO3",date:"07.01.2027",'
+                   'time:"13:00",round:"Opening match",stream:"main",timeZone:"EET"}')
+        pgl = 'playcast &quot;https://cstv.fragnet.net/a&quot; playcast &quot;https://cstv.fragnet.net/b&quot;'
+        entry = next(parse_pgl(listing, pgl, event))
+        self.assertEqual(str(entry[0].cstv_url), "https://cstv.fragnet.net/a")
+        source = OfficialFixtures(self.bot)
+        stamp = int(entry[0].starts_at.timestamp())
+        self.assertEqual(source.save(*entry, stamp), "added")
+        match = self.bot.db.match("o-" + entry[0].slug)
+        match.update(status="live", provider_updated=stamp + 80)
+        self.bot.db.save_match(match)
+        maps = [("de_nuke", [13, 7]), ("de_ancient", [16, 14])]
+        self.assertIsNone(source.save(entry[0], "finished", [2, 0], maps, stamp + 100))
+        self.assertEqual(source.save(entry[0], "finished", [2, 0], maps, stamp + 400), "updated")
+        saved = self.bot.db.match(match["id"])
+        self.assertEqual((saved["status"], saved["scores"]), ("finished", [2, 0]))
+        self.assertEqual([game["scores"] for game in saved["games"]], [[13, 7], [16, 14], None])
+        self.assertIsNone(source.save(*entry, stamp + 500))
+
+    def test_pgl_major_bracket_hides_unassigned_winners_and_keeps_known_dates(self):
+        event = tournament("PGL Major Singapore 2026", "1", date(2026, 11, 24), date(2026, 12, 13),
+                           "https://www.pglesports.com/cs2/pgl-major-singapore-2026/")
+        bracket = ('<div class="po-cell" data-node="SF1">'
+                   '<div class="when"><span>December 12</span><span>17:00 SGT</span></div>'
+                   '<div class="nm">Winner QF1</div><div class="s">–</div>'
+                   '<div class="nm">Winner QF2</div><div class="s">–</div></div>'
+                   '<div class="po-cell" data-node="F">'
+                   '<div class="when"><span>December 13</span><span>18:00 SGT</span></div>'
+                   '<div class="nm">Natus Vincere</div><div class="s">–</div>'
+                   '<div class="nm">FURIA</div><div class="s">–</div></div>')
+        [final] = list(parse_pgl_bracket(bracket, event))
+        self.assertEqual(final[0].slug, "pgl-singapore-final")
+        self.assertEqual(iso(final[0].starts_at.timestamp()), "2026-12-13T10:00:00+00:00")
+
+    async def test_blast_ignores_matches_from_other_tournaments_embedded_on_same_page(self):
+        event = tournament("BLAST Premier Test", "1", date(2027, 1, 1), date(2027, 1, 31),
+                           "https://blast.tv/cs/tournaments/test")
+        values = []
+
+        def item(value):
+            if isinstance(value, dict):
+                value = {f"_{item(key)}": item(child) for key, child in value.items()}
+            elif isinstance(value, list):
+                value = [item(child) for child in value]
+            values.append(value)
+            return len(values) - 1
+
+        row = {"uuid": "abcdef00-1234-5678-9abc-abcdef000001", "timeOfSeries": "2027-01-07T18:00:00Z",
+               "type": "BO3", "teamA": {"name": "Northstar"}, "teamB": {"name": "Redline"}}
+        item({"parentTournamentName": event["event"], "matches": [row]})
+        item({"parentTournamentName": "BLAST Premier Another Event",
+              "matches": [{**row, "uuid": "abcdef00-1234-5678-9abc-abcdef000002"}]})
+        html = f'<script>window.__reactRouterContext.streamController.enqueue({json.dumps(json.dumps(values))})</script>'
+        rows = list(parse_blast(html, event, event["event"]))
+        self.assertEqual([(entry.teams, status) for entry, status, _, _ in rows], [(("Northstar", "Redline"), "scheduled")])
 
     async def test_cstv_validates_teams_and_scores_across_a_side_swap(self):
         async with self.api_client() as client:
