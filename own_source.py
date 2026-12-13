@@ -1,10 +1,10 @@
 from hashlib import sha256
 from hmac import compare_digest, digest
 from time import time
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, HttpUrl
 
 from feeds import normalized
 
@@ -25,6 +25,14 @@ GSI_STATUS_LABELS = {
 }
 
 
+RoundScore = Annotated[int, Field(strict=True, ge=0, le=100)]
+
+
+class OwnMapResult(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    scores: tuple[RoundScore, RoundScore]
+
+
 class OwnMatch(BaseModel):
     slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,35}$")
     tournament: str = Field(min_length=1, max_length=100)
@@ -32,6 +40,10 @@ class OwnMatch(BaseModel):
     tier: Literal["1", "2"]
     best_of: Literal[1, 3, 5]
     starts_at: AwareDatetime
+    stage: str = Field(default="", max_length=100)
+    stream: HttpUrl | None = None
+    official_page: HttpUrl | None = None
+    results: list[OwnMapResult] = Field(default_factory=list, max_length=5)
 
 
 def identity(value, prefix):
@@ -46,17 +58,38 @@ def register_match(bot, entry):
         raise HTTPException(422, "Two different teams and a tournament are required")
     if bot.db.match(match_id):
         raise HTTPException(409, "Match already exists")
+    if any(url and url.scheme != "https" for url in (entry.stream, entry.official_page)):
+        raise HTTPException(422, "Match links must use HTTPS")
+    if len(entry.results) > entry.best_of:
+        raise HTTPException(422, "Too many maps for this series")
+    series = [0, 0]
+    needed = entry.best_of // 2 + 1
+    for game in entry.results:
+        a, b = game.scores
+        if not normalized(game.name) or a == b or max(a, b) < 13 or max(series) == needed:
+            raise HTTPException(422, "Invalid final map results")
+        series[int(b > a)] += 1
+    if entry.results and (max(series) != needed or entry.starts_at.timestamp() > time()):
+        raise HTTPException(422, "Final map results must decide a match that has started")
     record = {
         "id": match_id, "starts": int(entry.starts_at.timestamp()), "ends": 0,
         "teams": [{"id": identity(label, "ot"), "name": label} for label in teams],
-        "event": entry.tournament.strip(), "event_alias": entry.tournament.strip(), "stage": "",
+        "event": entry.tournament.strip(), "event_alias": entry.tournament.strip(), "stage": entry.stage.strip(),
         "tournament": identity(entry.tournament, "oe"), "tier": entry.tier, "bo": entry.best_of,
-        "status": "scheduled", "scores": None, "winner": None, "stream": None,
-        "provider_updated": int(time()), "sources": {},
+        "status": "finished" if entry.results else "scheduled", "scores": series if entry.results else None,
+        "winner": None, "stream": str(entry.stream) if entry.stream else None,
+        "provider_updated": int(time()),
+        "sources": {"Организатор": str(entry.official_page)} if entry.official_page else {},
         "games": [{"id": f"{match_id}:{number}", "number": number, "name": "",
                    "finished": False, "winner": None, "scores": None}
                   for number in range(1, entry.best_of + 1)],
     }
+    if entry.results:
+        record["winner"] = record["teams"][int(series[1] > series[0])]["id"]
+        for game, result in zip(record["games"], entry.results):
+            scores = list(result.scores)
+            game.update(name=result.name.strip(), finished=True, scores=scores,
+                        winner=record["teams"][int(scores[1] > scores[0])]["id"])
     bot.db.save_match(record)
     return record
 

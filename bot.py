@@ -442,6 +442,8 @@ class Bot:
             states = self.live.map_states(match, details)
         scores = self.live.series_score(match, states)
         lines = [f"🗺 <b>{title(match)}</b>"]
+        if match.get("stage"):
+            lines.append(escape(match["stage"]))
         if scores is not None and match["status"] in ("live", "finished"):
             lines.append(f"Счёт серии · <b>{versus(scores)}</b>")
         lines.extend(map_lines(match, states, include_planned=True) or
@@ -803,7 +805,9 @@ class Bot:
         command, _, argument = SHORTCUTS.get(text, text).partition(" ")
         command = command.split("@", 1)[0].lower()
         argument = argument.strip()
-        if command in ("/start", "/help"):
+        if command == "/start" and re.fullmatch(r"o-[a-z0-9][a-z0-9-]{0,35}", argument):
+            await self.send_match(chat, zone, argument)
+        elif command in ("/start", "/help"):
             await self.tg.send(chat, HELP, menu=MENU)
             if command == "/start" and not self.db.get_meta("zone_chosen:" + chat):
                 await self.timezone_menu(chat, zone)

@@ -383,6 +383,32 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([event["type"] for event in events], ["round_finished", "series_finished"])
             self.assertEqual(events[0]["source"], "OCR трансляции")
 
+    async def test_own_match_can_publish_official_links_and_verified_results(self):
+        async with self.api_client() as client:
+            root = "/v1/own/matches"
+            entry = {"slug": "verified-result", "tournament": "Tournament", "teams": ["Northstar", "Redline"],
+                     "tier": "1", "best_of": 3, "starts_at": iso(self.stamp - 3600), "stage": "Полуфинал",
+                     "stream": "https://example.org/broadcast", "official_page": "https://example.org/event"}
+            scores = [{"name": "Mirage", "scores": [7, 6]}, {"name": "Ancient", "scores": [13, 8]}]
+            self.assertEqual((await client.post(root, json={**entry, "results": scores})).status_code, 422)
+            scores[0]["scores"] = [16, 14]
+            reply = await client.post(root, json={**entry, "results": scores})
+            self.assertEqual(reply.status_code, 201)
+            match = reply.json()
+            self.assertEqual((match["status"], match["scores"]), ("finished", [2, 0]))
+            self.assertEqual(match["stream"], entry["stream"])
+            self.assertEqual(match["sources"], {"Организатор": entry["official_page"]})
+            path = "/v1/matches/o-verified-result"
+            maps = (await client.get(path + "/maps")).json()["items"]
+            self.assertTrue(all(item["final_score_confirmed"] for item in maps[:2]))
+            self.assertEqual((await client.get(path + "/events")).json()["items"], [])
+            await self.bot.update({"message": {"text": "/start o-verified-result",
+                                                 "chat": {"id": 1, "type": "private"}}})
+            _, card, buttons = self.bot.tg.messages[-1]
+            self.assertIn("Счёт серии · <b>2:0</b>", card)
+            self.assertIn("Полуфинал", card)
+            self.assertTrue(any(button.get("url") == entry["stream"] for row in buttons for button in row))
+
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()
         session.request = AsyncMock(side_effect=ApiError("GitHub", 403))

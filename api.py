@@ -45,6 +45,7 @@ def match_card(bot, match):
     card = {
         "id": match["id"], "teams": match["teams"], "tournament_id": match.get("tournament") or match["id"],
         "tournament": match["event"], "tier": match.get("tier"), "best_of": match["bo"],
+        "stage": match.get("stage"), "stream": match.get("stream"), "sources": match.get("sources", {}),
         "status": match["status"], "starts_at": utc(match["starts"]), "ends_at": utc(match.get("ends")),
         "scores": bot.live.series_score(match), "winner_team_id": match.get("winner"),
         "updated_at": utc(match.get("provider_updated") or match.get("updated")),
