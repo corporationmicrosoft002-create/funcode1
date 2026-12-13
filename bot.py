@@ -25,7 +25,8 @@ from live import Live, cito_match
 from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
 from official_calendar import CCT_CALENDARS, CCT_RAW, parse_cct, static_calendar
 from official_fixtures import OfficialFixtures
-from own_source import GSI_STATUS_LABELS, OwnMatch, approved_cstv, connection_status, register_match
+from own_source import (GSI_STATUS_LABELS, OwnMatch, approved_cstv, connection_status,
+                        fresh_cstv_observation, register_match)
 from storage import Database, WorkerAlreadyRunning
 
 
@@ -117,6 +118,7 @@ class Bot:
         self.map_history = OrderedDict()
         self.detail_limit = asyncio.Semaphore(3)
         self.delivery_after = 0
+        self.rounds_ready = asyncio.Event()
         self.panda_after = 0
         self.gg_after = 0
         self.panda_live_after = 0
@@ -344,16 +346,22 @@ class Bot:
             states = self.live.map_states(match) if match["status"] in ("live", "finished") else []
             scores = self.live.series_score(match, states) if states else match.get("scores")
             score = f" · серия {versus(scores)}" if scores is not None and match["status"] in ("live", "finished") else ""
+            observation = fresh_cstv_observation(match, stamp) if mode == "live" else None
             if mode == "live":
                 recent = next((state for state in reversed(states) if state["live"]), None)
-                if recent:
+                if observation:
+                    label = escape(observation["map"].removeprefix("de_").replace("_", " ").title())
+                    score = f' · {label} {versus(observation["scores"])}' + score
+                elif recent:
                     score = f' · {escape(recent["name"] or "Карта")} {versus(recent["scores"])}' + score
             label = " · перенесён" if match["status"] == "postponed" else (
                 " · отменён" if match["status"] == "cancelled" else ""
             )
             lines.append(f'\n{STATUSES[match["status"]]} <b>{title(match)}</b>{score}\n'
                          + status_line(match, zone) + label)
-            if mode in ("live", "results", "yesterday") and (maps := map_lines(match, states)):
+            if mode in ("live", "results", "yesterday") and (
+                maps := map_lines(match, [state for state in states if not (observation and state["live"])])
+            ):
                 lines.append("🗺 " + " · ".join(maps))
             if navigation:
                 rows.append([button("📋 " + " vs ".join(team["name"] for team in match["teams"])[:48],
@@ -475,6 +483,7 @@ class Bot:
         await self.tg.send(chat, text, self.match_buttons(chat, match))
 
     async def map_overview(self, match, zone):
+        stamp_now = now()
         details = await self.panda_map_details(match) if match["status"] in ("live", "finished") else []
         states = self.live.map_states(match, details)
         if (match["status"] == "finished" and self.live.missing_final_scores(match, states)
@@ -486,21 +495,31 @@ class Bot:
             lines.append(escape(match["stage"]))
         if scores is not None and match["status"] in ("live", "finished"):
             lines.append(f"Счёт серии · <b>{versus(scores)}</b>")
-        lines.extend(map_lines(match, states, include_planned=True) or
-                     ["Источник пока не передал счёт или названия карт."])
+        observation = fresh_cstv_observation(match, stamp_now)
+        maps = map_lines(match, [state for state in states if not (observation and state["live"])],
+                         include_planned=True)
+        lines.extend(maps)
+        if not maps and not observation:
+            lines.append("Источник пока не передал счёт или названия карт.")
         if match["id"].startswith("o-"):
-            diagnostic, received = connection_status(match, now())
-            if diagnostic in GSI_STATUS_LABELS:
+            if observation:
+                label = escape(observation["map"].removeprefix("de_").replace("_", " ").title())
+                lines.append(f'🔴 {label} · <b>{versus(observation["scores"])}</b> · счёт из CSTV')
+            diagnostic, received = connection_status(match, stamp_now)
+            if observation:
+                lines.append("Итог предыдущей карты уточняется.")
+            elif diagnostic in GSI_STATUS_LABELS:
                 lines.append(GSI_STATUS_LABELS[diagnostic])
                 if diagnostic == "stale" and received and match.get("cstv_url"):
                     lines.append(f"Последний кадр CSTV · {local_time(received, zone):%d.%m %H:%M:%S}")
-            elif diagnostic == "waiting_for_client" and match.get("cstv_url") and now() >= match["starts"]:
+            elif diagnostic == "waiting_for_client" and match.get("cstv_url") and stamp_now >= match["starts"]:
                 lines.append("Ожидаем первый кадр CSTV для этого матча.")
             if missing := sum(state["missing_rounds"] for state in states):
                 lines.append(f"Раунды без записи · {missing}")
         if match["status"] == "live" and not any(state["live"] for state in states):
             lines.append("Пораундовые данные для этой карты пока недоступны.")
-        stamp = max(match.get("provider_updated", 0), *(state["updated"] for state in states), 0)
+        stamp = max(match.get("provider_updated", 0), *(state["updated"] for state in states),
+                    observation["seen_at"] if observation else 0)
         if stamp:
             lines.append(f'Обновление данных · {local_time(stamp, zone):%d.%m %H:%M:%S}')
         return "\n".join(lines)
@@ -1110,13 +1129,21 @@ class Bot:
                     self.live.watch(match_id, self.panda_streams[match_id])
                 ))
 
-    async def background(self, job, delay):
+    async def background(self, job, delay, wakeup=None):
         while True:
+            if wakeup:
+                wakeup.clear()
             try:
                 await job()
             except Exception as exc:
                 LOG.error("%s: %s", job.__name__, type(exc).__name__)
-            await asyncio.sleep(delay)
+            if wakeup:
+                try:
+                    await asyncio.wait_for(wakeup.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(delay)
 
     async def poll(self):
         offset = int(self.db.get_meta("telegram_offset") or 0)
@@ -1179,17 +1206,18 @@ class Bot:
             })
             self.webhook_ready = True
             LOG.info("Вебхук Telegram подключён.")
-        jobs = [(self.dispatch, 3), (self.cleanup, 86400)]
+        jobs = [(self.cleanup, 86400)]
         cstv = None
         if self.own_source_only:
             jobs.append((self.official_calendar_cycle, 1800))
             jobs.append((self.official_fixtures.cycle, 60))
             if os.getenv("CS2_CSTV_ENABLED") == "1":
                 cstv = Cstv(self)
-                jobs.append((cstv.cycle, 25))
+                jobs.append((cstv.cycle, 12))
         else:
             jobs.extend(((self.fixture_cycle, 15), (self.catalog_cycle, 300), (self.live_cycle, 5)))
         tasks = [asyncio.create_task(self.background(job, delay)) for job, delay in jobs]
+        tasks.append(asyncio.create_task(self.background(self.dispatch, 3, self.rounds_ready)))
         try:
             if webhook_url:
                 await asyncio.Event().wait()

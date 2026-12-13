@@ -23,7 +23,7 @@ GSI_STATUS_LABELS = {
     "score_went_backwards": "Игра передала более ранний счёт. Ожидаем обновление.",
     "awaiting_final_score": "Ожидаем подтверждение финального счёта карты.",
     "waiting_for_next_map": "Ожидаем следующую карту.",
-    "stale": "Данные потока устарели. Показан последний полученный счёт.",
+    "stale": "Показан последний подтверждённый счёт. Ждём новые раунды.",
 }
 
 
@@ -191,6 +191,7 @@ def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, s
             if match.get("gsi", {}) is gsi:
                 match["gsi"] = dict(gsi)
             match["gsi"]["checkpoint"] = checkpoint
+            match["gsi"].pop("observation", None)
         if match != original:
             bot.db.save_match(match)
     return status
@@ -311,3 +312,9 @@ def connection_status(match, stamp):
     if not received:
         return "waiting_for_client", None
     return ("stale" if stamp - received > 90 else gsi["status"]), received
+
+
+def fresh_cstv_observation(match, stamp):
+    observation = match.get("gsi", {}).get("observation")
+    if match["status"] == "live" and observation and stamp - observation["seen_at"] <= 90:
+        return observation

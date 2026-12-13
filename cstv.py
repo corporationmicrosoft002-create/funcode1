@@ -85,6 +85,19 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
     status = record_scoreboard(bot, match, game_map, round_data, stamp, None, source=source, checkpoint=checkpoint)
     if archive_at is not None and status not in ("finished", "waiting_for_next_map"):
         return False
+    if archive_at is None and checkpoint and status == "unexpected_map":
+        stored = bot.db.match(match["id"])
+        gsi = stored.get("gsi", {})
+        prior = gsi.get("observation", {})
+        ordered = [scores[observed.index(team_key(team["name"], match))] for team in match["teams"]]
+        if all(prior.get(key) == checkpoint[key] for key in ("relay", "map", "signup", "protocol")) and (
+            (checkpoint["tick"], checkpoint["fragment"]) <= (prior["tick"], prior["fragment"])
+            or any(score < old for score, old in zip(ordered, prior["scores"]))
+        ):
+            return False
+        gsi["observation"] = {**checkpoint, "scores": ordered}
+        stored["gsi"] = gsi
+        bot.db.save_match(stored)
     if archive_at is not None:
         LOG.info("CSTV восстановил итог карты · %s · %s.", " — ".join(teams), map_name)
     return True
@@ -170,7 +183,9 @@ class Cstv:
             if observed:
                 delay = 2
             await asyncio.sleep(delay)
-            delay = min(delay * 2, 30)
+            primary_expected = any(match.get("cstv_url") == relay and match["starts"] <= time()
+                                   for match in candidates)
+            delay = min(delay * 2, 10 if primary_expected else 30)
 
     async def read(self, node, relay, checkpoint):
         arguments = [str(node), "--max-old-space-size=140", str(self.folder / READER.name), relay]
@@ -192,6 +207,7 @@ class Cstv:
                     break
                 snapshot = json.loads(line)
                 if isinstance(snapshot, dict) and apply_cstv(self.bot, candidates, snapshot, relay):
+                    self.bot.rounds_ready.set()
                     key = tuple(snapshot["teams"])
                     if key not in announced:
                         LOG.info("CSTV подключён · %s · %s.", " — ".join(key), relay)

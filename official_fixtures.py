@@ -29,6 +29,12 @@ PGL_RECORD = re.compile(r"\{(?:leftTeam|leftTeamKey):")
 JS_TOKEN = re.compile(rf'{JSON_STRING}|[{{}}]')
 JS_VALUE = re.compile(rf'({JSON_STRING})|([A-Za-z]\w*)(?=\s*:)|(![01])')
 PGL_SCRIPTS = re.compile(r'<script\b[^>]*\bsrc="(/_next/static/chunks/app/cs2/[-a-z0-9]+/page-[-a-z0-9]+\.js)"', re.I)
+PGL_CHUNKS = re.compile(r'<script\b[^>]*\bsrc="(/_next/static/chunks/\d+-[a-f0-9]+\.js)"', re.I)
+PGL_ARCHIVE_MODULE = re.compile(r"\b\w+=[\w$]+\((\d+)\),\w+=.{0,120}\.stage1Matches")
+PGL_TEAM_DATA = re.compile(r'\{"logo":"(?:/images/CS2_events/teamsImages/)[^"]+","name":(' + JSON_STRING + r')\}')
+ESL_TEAM_DATA = re.compile(r'<h3 class="elementor-image-box-title">\s*([^<]+?)\s*</h3>', re.I)
+PGL_MAJOR = "PGL Major Singapore 2026"
+ESL_REGIONALS = "ESL Challenger League Season 52 Regional Finals"
 PGL_CELL = re.compile(r'<div class="po-cell(?: [^"]*)?" data-node="(QF[1-4]|SF[12]|F|TP)">')
 PGL_TIME = re.compile(r'<div class="when"><span>([^<]+)</span><span>(\d\d:\d\d) ([A-Z]+)</span>')
 PGL_SIDE = re.compile(r'<div class="nm">([^<]+)</div><div class="s">([^<]+)</div>')
@@ -158,7 +164,7 @@ def pgl_objects(script):
                 break
 
 
-def parse_pgl(script, page, event):
+def parse_pgl(script, page, event, *, archive=False):
     relays = list(dict.fromkeys(url for raw in PGL_RELAY.findall(unescape(page) + script)
                                 if (url := approved_cstv(raw))))
     for row in pgl_objects(script):
@@ -172,6 +178,8 @@ def parse_pgl(script, page, event):
         sides = (name(row.get("leftTeam")), name(row.get("rightTeam")))
         stage = name(row.get("round"))
         slot = row.get("matchId") or stage or "|".join(sorted(sides))
+        if archive:
+            slot = f"{when.date()}|{slot}"
         slug = identity(f"{event['event']}|{slot}|{'|'.join(sorted(map(normalized, sides)))}", "p-")
         stream = row.get("stream")
         # The organizer uses "main" and "secondary" for the A/B broadcast.
@@ -259,6 +267,9 @@ class OfficialFixtures:
         self.bot = bot
         self.session = bot.feeds.session
         self.blast = json.loads(bot.db.get_meta("official_blast_calendar") or "{}")
+        self.rosters = json.loads(bot.db.get_meta("official_rosters") or "{}")
+        self.pgl_scripts = {}
+        self.pgl_archive_loaded = set()
         self.after = {}
 
     async def discover_blast(self, stamp):
@@ -303,21 +314,70 @@ class OfficialFixtures:
                                               "fixture_label": label, "fixture_url": event["official_url"] + "/match"}
             else:
                 by_name[label] = {**event, "fixture_label": label, "fixture_url": event["official_url"] + "/match"}
-        return list(by_name.values())
+        return [{**event, "teams": self.rosters.get(event["id"], event["teams"])} for event in by_name.values()]
+
+    async def pgl_script(self, url):
+        if url not in self.pgl_scripts:
+            self.pgl_scripts[url] = await self.session.text("PGL", url)
+            if len(self.pgl_scripts) > 12:
+                del self.pgl_scripts[next(iter(self.pgl_scripts))]
+        return self.pgl_scripts[url]
+
+    def store_roster(self, event, names):
+        teams = {}
+        for label in names:
+            key = normalized(label)
+            if key and not UNDECIDED_TEAM.fullmatch(key):
+                teams[identity(label, "ot")] = {"id": identity(label, "ot"), "name": label}
+        roster = sorted(teams.values(), key=lambda item: item["name"].casefold())
+        if roster and self.rosters.get(event["id"]) != roster:
+            self.rosters[event["id"]] = roster
+            self.bot.db.set_meta("official_rosters", json.dumps(self.rosters))
+
+    async def load_major_archive(self, url, page, script, event, stamp):
+        module = PGL_ARCHIVE_MODULE.search(script)
+        if not module:
+            return
+        chunk = next((path for path in PGL_CHUNKS.findall(page)
+                      if path.rsplit("/", 1)[-1].startswith(module[1] + "-")), None)
+        if not chunk or chunk in self.pgl_archive_loaded:
+            return
+        data = await self.pgl_script(urljoin(url, chunk))
+        rows = [(entry, status, scores, maps)
+                for entry, status, scores, maps in parse_pgl(data, page, event, archive=True)
+                if event["starts"] <= entry.starts_at.timestamp() <= event["ends"]]
+        finished = [row for row in rows if row[1] == "finished" and row[0].starts_at.timestamp() < stamp]
+        if not finished:
+            return
+        for entry, status, scores, maps in finished:
+            self.save(entry, status, scores, maps, stamp)
+        self.store_roster(event, (team for entry, *_ in rows for team in entry.teams))
+        self.pgl_archive_loaded.add(chunk)
+        LOG.info("Архив PGL · %s · %d завершённых матчей, %d команд.", event["event"], len(finished),
+                 len(self.rosters[event["id"]]))
 
     async def fetch(self, url, events, stamp):
         try:
             page = await self.session.text("Расписание организатора", url)
             script = ""
             if urlsplit(url).hostname == "www.pglesports.com" and (chunk := PGL_SCRIPTS.search(page)):
-                script = await self.session.text("PGL", urljoin(url, chunk[1]))
+                script = await self.pgl_script(urljoin(url, chunk[1]))
             count = Counter()
             for event in events:
                 if event.get("fixture_label"):
                     rows = parse_blast(page, event, event["fixture_label"])
                 elif urlsplit(url).hostname == "www.pglesports.com":
+                    if event["event"] == PGL_MAJOR:
+                        try:
+                            await self.load_major_archive(url, page, script, event, stamp)
+                        except ApiError as exc:
+                            LOG.info("Архив PGL · %s.", exc)
+                    else:
+                        self.store_roster(event, (json.loads(row) for row in PGL_TEAM_DATA.findall(script)))
                     rows = list(parse_pgl(script, page, event)) or list(parse_pgl_bracket(page, event))
                 else:
+                    if event["event"] == ESL_REGIONALS:
+                        self.store_roster(event, (unescape(team) for team in ESL_TEAM_DATA.findall(page)))
                     rows = parse_public_schedule(page, event, shared=len(events) > 1 or event["event"].startswith("CCT "))
                 for entry, status, score, maps in rows:
                     if event["starts"] - DAY <= entry.starts_at.timestamp() < event["ends"] + DAY:
@@ -340,7 +400,9 @@ class OfficialFixtures:
                   if match["status"] in ("scheduled", "live")}
         pages = {}
         for event in self.bot.stages:
-            if event["starts"] > stamp + 7 * DAY or event["ends"] < stamp - 2 * DAY:
+            upcoming_pgl = (urlsplit(event["official_url"]).hostname == "www.pglesports.com"
+                            and stamp < event["starts"] <= stamp + 90 * DAY)
+            if not upcoming_pgl and (event["starts"] > stamp + 7 * DAY or event["ends"] < stamp - 2 * DAY):
                 continue
             url = event.get("fixture_url") or event["official_url"]
             if event["event"].startswith("CCT "):
@@ -352,8 +414,11 @@ class OfficialFixtures:
                 delay = 60
             else:
                 delay = 300 if any(row["starts"] <= stamp + DAY for row in events) else 1800
+                if all(row["starts"] > stamp + 7 * DAY for row in events):
+                    delay = 21600
             self.after[url] = stamp + delay
         await asyncio.gather(*(self.fetch(url, events, stamp) for url, events in pages.items()))
+        self.bot.stages = self.calendar()
 
     def save(self, entry, status, scores, maps, stamp):
         starts = int(entry.starts_at.timestamp())

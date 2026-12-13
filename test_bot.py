@@ -490,6 +490,28 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final[0].slug, "pgl-singapore-final")
         self.assertEqual(iso(final[0].starts_at.timestamp()), "2026-12-13T10:00:00+00:00")
 
+    async def test_major_archive_separates_rematches_and_registers_rosters_without_fixtures(self):
+        event = tournament("PGL Major Singapore 2026", "1", date(2026, 11, 24), date(2026, 12, 13),
+                           "https://www.pglesports.com/cs2/pgl-major-singapore-2026/")
+        source = OfficialFixtures(self.bot)
+        page = '<script src="/_next/static/chunks/271-abcd12.js"></script>'
+        script = "a=t(271),b=build([a.stage1Matches]);"
+        match = ('{leftTeam:"FURIA",rightTeam:"Natus Vincere",format:"BO1",time:"13:00",'
+                 'timeZone:"SGT",round:"Round 2",date:"24.11.2026",status:"end",leftScore:1,rightScore:0}')
+        source.pgl_script = AsyncMock(return_value=match + "," + match.replace("24.11", "28.11"))
+        stamp = int(datetime.fromisoformat("2026-12-13T10:00:00+00:00").timestamp())
+        await source.load_major_archive(event["official_url"], page, script, event, stamp)
+        await source.load_major_archive(event["official_url"], page, script, event, stamp)
+        rows = [row for row in self.bot.db.matches(event["starts"], event["ends"])
+                if row["tournament"] == event["id"]]
+        self.assertEqual(len(rows), 2)
+        self.assertNotEqual(rows[0]["id"], rows[1]["id"])
+        self.assertEqual(source.pgl_script.await_count, 1)
+        self.bot.official_stages, self.bot.cct_stages = [event], {}
+        self.bot.stages = source.calendar()
+        await self.bot.list_teams("1", "UTC", tournament=event["id"])
+        self.assertIn("Участники турнира</b> · 2", self.bot.tg.messages[-1][1])
+
     async def test_blast_ignores_matches_from_other_tournaments_embedded_on_same_page(self):
         event = tournament("BLAST Premier Test", "1", date(2027, 1, 1), date(2027, 1, 31),
                            "https://blast.tv/cs/tournaments/test")
@@ -646,6 +668,31 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(match["status"], "finished")
         self.assertEqual(match["gsi"]["received_at"], self.stamp - 120)
         self.assertEqual(self.bot.live.map_states(match)[0]["scores"], [13, 11])
+
+    async def test_cstv_shows_a_fresh_map_score_when_the_previous_result_is_missing(self):
+        relay = "https://cstv.fragnet.net/a"
+        match_id = "o-clock-recovery"
+        async with self.api_client() as client:
+            entry = {"slug": "clock-recovery", "tournament": "Test Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "1", "best_of": 3, "starts_at": iso(self.stamp - 500), "cstv_url": relay}
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+
+        def emit(map_name, elapsed, tick, scores):
+            snapshot = {"map": map_name, "teams": ["Northstar", "Redline"], "scores": scores,
+                        "cursor": {"map": map_name, "fragment": tick, "tick": tick, "signup": 0, "protocol": 5}}
+            with patch("cstv.time", return_value=self.stamp + elapsed):
+                return apply_cstv(self.bot, [self.bot.db.match(match_id)], snapshot, relay)
+
+        self.assertTrue(emit("de_mirage", -150, 99, [12, 11]))
+        self.assertTrue(emit("de_ancient", 0, 10, [4, 2]))
+        self.assertFalse(emit("de_ancient", 1, 9, [5, 2]))
+        match = self.bot.db.match(match_id)
+        card = await self.bot.map_overview(match, "UTC")
+        self.assertIn("Ancient · <b>4:2</b>", card)
+        self.assertIn("Итог предыдущей карты уточняется", card)
+        self.assertNotIn("Ждём новые раунды", card)
+        self.assertFalse(self.bot.db.round_state(match_id + ":2"))
+        self.assertEqual(self.bot.db.event_feed(match_id, 0, 10), [])
 
     async def test_cstv_map_change_recovers_terminal_score_only(self):
         match_id = "o-map-change"

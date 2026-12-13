@@ -111,7 +111,7 @@ try {
         },
     };
     broadcast = new HttpBroadcastReader(reader, relay, { fetcher,
-        deltaThrottle: cachedFull ? 400 : 1_000, maxDeltaRetries: 6 });
+        deltaThrottle: 400, deltaRetryInterval: 500, maxDeltaRetries: 12 });
     const start = await broadcast.start();
     if (start.status === "ready" && !archiveAt) await broadcast.run();
 } catch (error) {
