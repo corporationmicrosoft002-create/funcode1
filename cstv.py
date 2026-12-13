@@ -7,7 +7,7 @@ from tempfile import gettempdir
 from time import time
 
 from feeds import normalized
-from own_source import approved_cstv, record_scoreboard
+from own_source import approved_cstv, cstv_final_score, record_scoreboard
 
 
 LOG = logging.getLogger("cs2.cstv")
@@ -46,11 +46,20 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
     cursor = snapshot.get("cursor")
     checkpoint = None
     stamp = int(time())
+    archive_at = snapshot.get("archive_at")
+    if archive_at is not None and (type(archive_at) is not int or not stamp - 7200 <= archive_at < stamp - 60
+                                  or snapshot.get("finished") is not True or not cstv_final_score(scores)):
+        return False
     if relay and isinstance(cursor, dict) and cursor.get("map") == map_name and all(
         type(cursor.get(key)) is int and cursor[key] >= 0 for key in ("fragment", "tick", "signup", "protocol")
     ):
         gsi = match.get("gsi", {})
         previous = gsi.get("checkpoint", {})
+        if archive_at is not None:
+            if (previous.get("relay") != relay
+                    or any(previous.get(key) != cursor[key] for key in ("map", "signup", "protocol"))):
+                return False
+            stamp = max(archive_at, gsi.get("received_at", 0))
         if previous:
             if previous.get("relay") != relay:
                 if stamp - previous.get("seen_at", gsi.get("received_at", 0)) < RELAY_HANDOVER_SECONDS:
@@ -63,6 +72,8 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
                     return False
         checkpoint = {key: cursor[key] for key in ("map", "fragment", "tick", "signup", "protocol")}
         checkpoint.update(relay=relay, seen_at=stamp, finished=snapshot.get("finished") is True)
+    if archive_at is not None and not checkpoint:
+        return False
     observed = [team_key(team, match) for team in teams]
     sides = {team_key(team["name"], match): team["name"] for team in match["teams"]}
     round_data = {"source_winner": snapshot.get("winner"), "source_reason": snapshot.get("reason")}
@@ -71,7 +82,11 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
         "team_t": {"name": sides[observed[0]], "score": scores[0]},
         "team_ct": {"name": sides[observed[1]], "score": scores[1]},
     }
-    record_scoreboard(bot, match, game_map, round_data, stamp, None, source=source, checkpoint=checkpoint)
+    status = record_scoreboard(bot, match, game_map, round_data, stamp, None, source=source, checkpoint=checkpoint)
+    if archive_at is not None and status not in ("finished", "waiting_for_next_map"):
+        return False
+    if archive_at is not None:
+        LOG.info("CSTV восстановил итог карты · %s · %s.", " — ".join(teams), map_name)
     return True
 
 

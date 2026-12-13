@@ -15,6 +15,7 @@ let lastSentAt = 0;
 let roundEnd;
 let matchEnded = false;
 let broadcast;
+let archiveAt;
 
 function setMap(name) {
     if (name && name !== mapName) {
@@ -47,6 +48,7 @@ reader.on("tickend", (tick) => {
     const scores = teams.map((team) => team.score);
     const finished = (rules.phase === "postgame" || matchEnded) && Math.max(...scores) >= 13
         && scores[0] !== scores[1];
+    if (archiveAt && !finished) return;
     const signature = JSON.stringify([mapName, ...teams.map((team) => team.clanName), ...scores, finished]);
     const stamp = Date.now();
     if (signature === lastSignature && stamp - lastSentAt < 25_000) return;
@@ -54,7 +56,7 @@ reader.on("tickend", (tick) => {
     lastSignature = signature;
     lastSentAt = stamp;
     console.log(JSON.stringify({ map: mapName, teams: teams.map((team) => team.clanName),
-        scores, finished, winner: recentRound?.winner, reason: recentRound?.reason,
+        scores, finished, winner: recentRound?.winner, reason: recentRound?.reason, archive_at: archiveAt,
         cursor: { map: mapName, fragment: broadcast.fragment, tick,
             signup: broadcast.sync.signup_fragment, protocol: broadcast.sync.protocol } }));
 });
@@ -72,15 +74,19 @@ const relayFetcher = createDefaultFetcher(relay, {
 try {
     const resume = process.argv[3] ? JSON.parse(process.argv[3]) : null;
     const sync = await relayFetcher.json("sync", requestSignal());
+    const sameMap = resume && resume.map === sync.map && resume.signup === sync.signup_fragment
+        && resume.protocol === sync.protocol && !sync.token_redirect;
     if (typeof sync.rcvage === "number" && sync.rcvage > 60) {
-        throw new Error("Relay inactive");
+        if (!sameMap || sync.rcvage > 7200 || sync.tick < resume.tick || sync.fragment < resume.fragment) {
+            throw new Error("Relay inactive");
+        }
+        archiveAt = Math.floor(Date.now() / 1000 - sync.rcvage);
     }
     const behind = resume ? sync.fragment - resume.fragment : 0;
     let cachedFull;
     let resumePath;
-    if (resume && resume.map === sync.map && resume.signup === sync.signup_fragment
-            && resume.protocol === sync.protocol && behind > 0 && behind <= 50
-            && sync.tick >= resume.tick && sync.tick - resume.tick <= 4000 && !sync.token_redirect) {
+    if (!archiveAt && sameMap && behind > 0 && behind <= 50
+            && sync.tick >= resume.tick && sync.tick - resume.tick <= 4000) {
         resumePath = `${resume.fragment}/full`;
         try {
             const response = await relayFetcher.bytes(resumePath, requestSignal());
@@ -107,7 +113,7 @@ try {
     broadcast = new HttpBroadcastReader(reader, relay, { fetcher,
         deltaThrottle: cachedFull ? 400 : 1_000, maxDeltaRetries: 6 });
     const start = await broadcast.start();
-    if (start.status === "ready") await broadcast.run();
+    if (start.status === "ready" && !archiveAt) await broadcast.run();
 } catch (error) {
     console.error("CSTV:", error.message);
     process.exitCode = 1;

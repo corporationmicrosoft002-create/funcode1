@@ -489,9 +489,13 @@ class Bot:
         lines.extend(map_lines(match, states, include_planned=True) or
                      ["Источник пока не передал счёт или названия карт."])
         if match["id"].startswith("o-"):
-            diagnostic, _ = connection_status(match, now())
+            diagnostic, received = connection_status(match, now())
             if diagnostic in GSI_STATUS_LABELS:
                 lines.append(GSI_STATUS_LABELS[diagnostic])
+                if diagnostic == "stale" and received and match.get("cstv_url"):
+                    lines.append(f"Последний кадр CSTV · {local_time(received, zone):%d.%m %H:%M:%S}")
+            elif diagnostic == "waiting_for_client" and match.get("cstv_url") and now() >= match["starts"]:
+                lines.append("Ожидаем первый кадр CSTV для этого матча.")
             if missing := sum(state["missing_rounds"] for state in states):
                 lines.append(f"Раунды без записи · {missing}")
         if match["status"] == "live" and not any(state["live"] for state in states):

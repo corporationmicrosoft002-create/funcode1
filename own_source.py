@@ -179,7 +179,7 @@ def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, s
     with bot.db.atomic():
         status = apply_game_state(bot, match, game_map, round_data, stamp, source)
         if checkpoint and status in ("unexpected_map", "score_went_backwards"):
-            return
+            return status
         if (match != original or status != gsi.get("status") or stamp - gsi.get("received_at", 0) >= 5
                 or packet_time is not None and packet_time > prior_packet_time
                 or gsi.get("source") != source):
@@ -193,6 +193,7 @@ def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, s
             match["gsi"]["checkpoint"] = checkpoint
         if match != original:
             bot.db.save_match(match)
+    return status
 
 
 def cstv_final_score(scores):

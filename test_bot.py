@@ -620,6 +620,33 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.db.match(match_id)["gsi"]["checkpoint"]["relay"], backup)
         self.assertEqual([row[1] for row in self.bot.db.event_feed(match_id, 0, 10)], [1001, 1002])
 
+    async def test_cstv_archive_only_finishes_the_same_previously_observed_map(self):
+        relay = "https://cstv.fragnet.net/a"
+        match_id = "o-archive-final"
+        async with self.api_client() as client:
+            entry = {"slug": "archive-final", "tournament": "Test Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "1", "best_of": 1, "starts_at": iso(self.stamp - 3600), "cstv_url": relay}
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+        initial = {"map": "de_dust2", "teams": ["Northstar", "Redline"], "scores": [12, 11],
+                   "cursor": {"map": "de_dust2", "fragment": 100, "tick": 6400, "signup": 0, "protocol": 5}}
+        archive = {**initial, "scores": [13, 11], "finished": True, "archive_at": self.stamp - 120,
+                   "cursor": {**initial["cursor"], "fragment": 101, "tick": 6464}}
+
+        def apply(snapshot):
+            return apply_cstv(self.bot, [self.bot.db.match(match_id)], snapshot, relay)
+
+        self.assertFalse(apply(archive))
+        with patch("cstv.time", return_value=self.stamp - 160):
+            self.assertTrue(apply(initial))
+        self.assertFalse(apply({**archive, "finished": False}))
+        self.assertFalse(apply({**archive, "scores": [13, 12]}))
+        self.assertFalse(apply({**archive, "cursor": {**archive["cursor"], "signup": 1}}))
+        self.assertTrue(apply(archive))
+        match = self.bot.db.match(match_id)
+        self.assertEqual(match["status"], "finished")
+        self.assertEqual(match["gsi"]["received_at"], self.stamp - 120)
+        self.assertEqual(self.bot.live.map_states(match)[0]["scores"], [13, 11])
+
     async def test_cstv_map_change_recovers_terminal_score_only(self):
         match_id = "o-map-change"
         async with self.api_client() as client:
