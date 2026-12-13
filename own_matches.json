@@ -1,0 +1,54 @@
+[
+  {
+    "slug": "pgl-singapore-third",
+    "tournament": "PGL Major Singapore 2026",
+    "stage": "Матч за 3-е место",
+    "teams": ["G2 Esports", "The One"],
+    "tier": "1",
+    "best_of": 3,
+    "starts_at": "2026-12-13T14:30:00+08:00",
+    "stream": "https://www.twitch.tv/pgl",
+    "official_page": "https://www.pglesports.com/cs2/pgl-major-singapore-2026/"
+  },
+  {
+    "slug": "pgl-singapore-final",
+    "tournament": "PGL Major Singapore 2026",
+    "stage": "Гранд-финал",
+    "teams": ["Natus Vincere", "FURIA"],
+    "tier": "1",
+    "best_of": 5,
+    "starts_at": "2026-12-13T18:00:00+08:00",
+    "stream": "https://www.twitch.tv/pgl",
+    "official_page": "https://www.pglesports.com/cs2/pgl-major-singapore-2026/"
+  },
+  {
+    "slug": "pgl-singapore-semi-navi",
+    "tournament": "PGL Major Singapore 2026",
+    "stage": "Полуфинал",
+    "teams": ["G2 Esports", "Natus Vincere"],
+    "tier": "1",
+    "best_of": 3,
+    "starts_at": "2026-12-12T17:00:00+08:00",
+    "stream": "https://www.youtube.com/watch?v=AFgFkMNcaqY",
+    "official_page": "https://store.steampowered.com/news/posts/?appids=730",
+    "results": [
+      {"name": "Mirage", "scores": [9, 13]},
+      {"name": "Dust2", "scores": [4, 13]}
+    ]
+  },
+  {
+    "slug": "pgl-singapore-semi-furia",
+    "tournament": "PGL Major Singapore 2026",
+    "stage": "Полуфинал",
+    "teams": ["The One", "FURIA"],
+    "tier": "1",
+    "best_of": 3,
+    "starts_at": "2026-12-12T20:00:00+08:00",
+    "stream": "https://www.youtube.com/watch?v=OrwoSbW9Oys",
+    "official_page": "https://store.steampowered.com/news/posts/?appids=730",
+    "results": [
+      {"name": "Cache", "scores": [2, 13]},
+      {"name": "Dust2", "scores": [9, 13]}
+    ]
+  }
+]

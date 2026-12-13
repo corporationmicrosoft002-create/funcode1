@@ -21,7 +21,7 @@ from catalog import button, catalog, find_named, match_line, page_items, tier_bu
 from feeds import ApiError, Feeds, HttpClient, normalized, panda_game, parse_panda, parse_tournament, teams_key
 from live import Live, cito_match
 from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
-from own_source import GSI_STATUS_LABELS, connection_status
+from own_source import GSI_STATUS_LABELS, OwnMatch, connection_status, register_match
 from storage import Database, WorkerAlreadyRunning
 
 
@@ -131,6 +131,17 @@ class Bot:
 
     def matches(self, days=7, *, past=1):
         return self.db.matches(now() - past * 86400, now() + days * 86400)
+
+    def import_official_matches(self):
+        source = Path(__file__).with_name("own_matches.json")
+        cutoff = now() - 7 * 86400
+        added = 0
+        for raw in json.loads(source.read_text(encoding="utf-8")):
+            entry = OwnMatch.model_validate(raw)
+            if entry.starts_at.timestamp() >= cutoff and self.db.match("o-" + entry.slug) is None:
+                register_match(self, entry)
+                added += 1
+        LOG.info("Официальные карточки · добавлено %d.", added)
 
     def catalogs(self):
         return catalog(self.stages, self.matches(8, past=7))
@@ -1106,6 +1117,8 @@ class Bot:
             self.db.mark_sent("telegram_webhook", key, now())
 
     async def run(self, webhook_url="", webhook_secret=""):
+        if self.own_source_only:
+            self.import_official_matches()
         for attempt in range(4):
             try:
                 me = await self.tg.call("getMe", {})

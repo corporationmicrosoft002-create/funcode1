@@ -409,6 +409,18 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Полуфинал", card)
             self.assertTrue(any(button.get("url") == entry["stream"] for row in buttons for button in row))
 
+    async def test_official_import_is_idempotent_and_shows_the_pgl_final_in_local_time(self):
+        stamp = 1797144000
+        with patch("bot.now", return_value=stamp), patch("own_source.time", return_value=stamp):
+            self.bot.import_official_matches()
+            self.bot.import_official_matches()
+            text, _ = self.bot.agenda("Asia/Qyzylorda", mode="0")
+            self.assertIn("15:00", text)
+            self.assertIn("FURIA", text)
+        matches = self.bot.db.matches(stamp - 2 * 86400, stamp + 86400)
+        ids = [match["id"] for match in matches if match["id"].startswith("o-pgl-singapore-")]
+        self.assertEqual(len(ids), 4)
+
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()
         session.request = AsyncMock(side_effect=ApiError("GitHub", 403))
