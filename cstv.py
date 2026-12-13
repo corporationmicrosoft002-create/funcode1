@@ -23,7 +23,7 @@ def team_key(label, match):
     return ALIASES.get(key, key)
 
 
-def apply_cstv(bot, candidates, snapshot):
+def apply_cstv(bot, candidates, snapshot, relay=None):
     teams, scores = snapshot.get("teams"), snapshot.get("scores")
     map_name = snapshot.get("map")
     if (not isinstance(teams, list) or len(teams) != 2 or not all(isinstance(team, str) for team in teams)
@@ -41,6 +41,18 @@ def apply_cstv(bot, candidates, snapshot):
     source = "PGL CSTV" if match["event"].startswith("PGL ") else "CSTV"
     if match["status"] == "live" and match.get("gsi", {}).get("source") not in (None, source):
         return False
+    cursor = snapshot.get("cursor")
+    checkpoint = None
+    if relay and isinstance(cursor, dict) and cursor.get("map") == map_name and all(
+        type(cursor.get(key)) is int and cursor[key] >= 0 for key in ("fragment", "tick", "signup", "protocol")
+    ):
+        previous = match.get("gsi", {}).get("checkpoint", {})
+        if (previous.get("relay") == relay and all(previous.get(key) == cursor[key]
+                for key in ("map", "signup", "protocol"))
+                and (cursor["tick"], cursor["fragment"]) < (previous["tick"], previous["fragment"])):
+            return False
+        checkpoint = {key: cursor[key] for key in ("map", "fragment", "tick", "signup", "protocol")}
+        checkpoint["relay"] = relay
     observed = [team_key(team, match) for team in teams]
     sides = {team_key(team["name"], match): team["name"] for team in match["teams"]}
     round_data = {"source_winner": snapshot.get("winner"), "source_reason": snapshot.get("reason")}
@@ -49,7 +61,7 @@ def apply_cstv(bot, candidates, snapshot):
         "team_t": {"name": sides[observed[0]], "score": scores[0]},
         "team_ct": {"name": sides[observed[1]], "score": scores[1]},
     }
-    record_scoreboard(bot, match, game_map, round_data, int(time()), None, source=source)
+    record_scoreboard(bot, match, game_map, round_data, int(time()), None, source=source, checkpoint=checkpoint)
     return True
 
 
@@ -108,21 +120,46 @@ class Cstv:
             (self.folder / READER.name).write_bytes(READER.read_bytes())
             self.ready = True
         for relay in pending:
-            self.tasks[relay] = asyncio.create_task(self.read(node, relay))
+            self.tasks[relay] = asyncio.create_task(self.watch(node, relay))
 
-    async def read(self, node, relay):
+    async def watch(self, node, relay):
+        delay = 2
+        while candidates := self.candidates().get(relay):
+            checkpoints = [match["gsi"]["checkpoint"] for match in candidates
+                           if match.get("gsi", {}).get("checkpoint", {}).get("relay") == relay]
+            checkpoint = checkpoints[0] if len(checkpoints) == 1 else None
+            try:
+                observed = await self.read(node, relay, checkpoint)
+            except (OSError, ValueError) as exc:
+                LOG.info("CSTV · повтор подключения · %s.", type(exc).__name__)
+                observed = False
+            if not self.candidates().get(relay):
+                return
+            if observed:
+                delay = 2
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+    async def read(self, node, relay, checkpoint):
+        arguments = [str(node), "--max-old-space-size=140", str(self.folder / READER.name), relay]
+        if checkpoint:
+            arguments.append(json.dumps(checkpoint))
         parser = await asyncio.create_subprocess_exec(
-            str(node), "--max-old-space-size=140", str(self.folder / READER.name), relay,
+            *arguments,
             stdout=asyncio.subprocess.PIPE,
         )
         announced = set()
         try:
             while candidates := self.candidates().get(relay):
-                line = await asyncio.wait_for(parser.stdout.readline(), timeout=45)
+                try:
+                    line = await asyncio.wait_for(parser.stdout.readline(), timeout=45)
+                except TimeoutError:
+                    LOG.info("CSTV · ожидание кадра истекло, переподключаемся.")
+                    break
                 if not line:
                     break
                 snapshot = json.loads(line)
-                if apply_cstv(self.bot, candidates, snapshot):
+                if isinstance(snapshot, dict) and apply_cstv(self.bot, candidates, snapshot, relay):
                     key = tuple(snapshot["teams"])
                     if key not in announced:
                         LOG.info("CSTV подключён · %s.", " — ".join(key))
@@ -134,6 +171,7 @@ class Cstv:
                 except ProcessLookupError:
                     pass
             await parser.communicate()
+        return bool(announced)
 
     async def close(self):
         for task in self.tasks.values():

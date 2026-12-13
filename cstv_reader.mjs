@@ -1,4 +1,4 @@
-import { createDefaultFetcher, DemoReader, EntityMode } from "cs2parser";
+import { createDefaultFetcher, DemoReader, EntityMode, HttpBroadcastReader } from "cs2parser";
 
 const relay = process.argv[2];
 const relayUrl = new URL(relay);
@@ -14,12 +14,22 @@ let lastSignature = "";
 let lastSentAt = 0;
 let roundEnd;
 let matchEnded = false;
+let broadcast;
+
+function setMap(name) {
+    if (name && name !== mapName) {
+        mapName = name;
+        roundEnd = undefined;
+        matchEnded = false;
+        lastSignature = "";
+    }
+}
 
 reader.on("broadcastsync", (sync) => {
-    mapName = sync.map || "";
+    setMap(sync.map);
 });
 reader.on("serverinfo", (info) => {
-    mapName = info.map_name || mapName;
+    setMap(info.map_name);
 });
 reader.gameEvents.on("round_end", (event) => {
     roundEnd = { tick: reader.currentTick, winner: event.winner, reason: reasons.get(event.reason) };
@@ -44,7 +54,9 @@ reader.on("tickend", (tick) => {
     lastSignature = signature;
     lastSentAt = stamp;
     console.log(JSON.stringify({ map: mapName, teams: teams.map((team) => team.clanName),
-        scores, finished, winner: recentRound?.winner, reason: recentRound?.reason }));
+        scores, finished, winner: recentRound?.winner, reason: recentRound?.reason,
+        cursor: { map: mapName, fragment: broadcast.fragment, tick,
+            signup: broadcast.sync.signup_fragment, protocol: broadcast.sync.protocol } }));
 });
 
 function requestSignal(signal) {
@@ -57,21 +69,45 @@ const relayFetcher = createDefaultFetcher(relay, {
     headers: { "User-Agent": "CS2 Matches scoreboard" },
     redirect: "error",
 });
-const fetcher = {
-    async json(path, signal) {
-        const payload = await relayFetcher.json(path, requestSignal(signal));
-        if (typeof payload.rcvage === "number" && payload.rcvage > 60) {
-            throw new Error("Relay inactive");
-        }
-        return payload;
-    },
-    bytes(path, signal) {
-        return relayFetcher.bytes(path, requestSignal(signal));
-    },
-};
-
 try {
-    await reader.parseHttpBroadcast(relay, { fetcher });
+    const resume = process.argv[3] ? JSON.parse(process.argv[3]) : null;
+    const sync = await relayFetcher.json("sync", requestSignal());
+    if (typeof sync.rcvage === "number" && sync.rcvage > 60) {
+        throw new Error("Relay inactive");
+    }
+    const behind = resume ? sync.fragment - resume.fragment : 0;
+    let cachedFull;
+    let resumePath;
+    if (resume && resume.map === sync.map && resume.signup === sync.signup_fragment
+            && resume.protocol === sync.protocol && behind > 0 && behind <= 50
+            && sync.tick >= resume.tick && sync.tick - resume.tick <= 4000 && !sync.token_redirect) {
+        resumePath = `${resume.fragment}/full`;
+        try {
+            const response = await relayFetcher.bytes(resumePath, requestSignal());
+            if (response.ok) {
+                cachedFull = response;
+                sync.fragment = resume.fragment;
+                console.error("CSTV: resuming from a saved keyframe.");
+            }
+        } catch {
+            // A discarded or temporarily inaccessible keyframe must not stop the live feed.
+        }
+    }
+    const fetcher = {
+        async json() { return sync; },
+        bytes(path, signal) {
+            if (cachedFull && path === resumePath) {
+                const response = cachedFull;
+                cachedFull = undefined;
+                return Promise.resolve(response);
+            }
+            return relayFetcher.bytes(path, requestSignal(signal));
+        },
+    };
+    broadcast = new HttpBroadcastReader(reader, relay, { fetcher,
+        deltaThrottle: cachedFull ? 400 : 1_000, maxDeltaRetries: 6 });
+    const start = await broadcast.start();
+    if (start.status === "ready") await broadcast.run();
 } catch (error) {
     console.error("CSTV:", error.message);
     process.exitCode = 1;

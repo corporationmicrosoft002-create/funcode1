@@ -461,6 +461,52 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             groups = Cstv(self.bot).candidates()
             self.assertEqual([match["id"] for match in groups["https://cstv.fragnet.net/b"]], ["o-other-feed"])
 
+    async def test_cstv_checkpoint_survives_restart_and_blocks_out_of_order_scores(self):
+        relay = "https://cstv.fragnet.net/a"
+        match_id = "o-resume-feed"
+        async with self.api_client() as client:
+            entry = {"slug": "resume-feed", "tournament": "Test Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "2", "best_of": 1, "starts_at": iso(self.stamp - 60), "cstv_url": relay}
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+        def snapshot(bot, frag, scores, finished=False):
+            return apply_cstv(bot, [bot.db.match(match_id)], {
+                "map": "de_mirage", "teams": ["Northstar", "Redline"], "scores": scores,
+                "finished": finished, "cursor": {"map": "de_mirage", "fragment": frag, "tick": frag * 64,
+                                                   "signup": 0, "protocol": 5},
+            }, relay)
+        self.assertTrue(snapshot(self.bot, 10, [1, 0]))
+        restarted = Bot(None, "test")
+        self.addCleanup(restarted.db.connection.close)
+        self.assertEqual(restarted.db.match(match_id)["gsi"]["checkpoint"]["fragment"], 10)
+        self.assertFalse(snapshot(restarted, 9, [2, 0]))
+        self.assertTrue(snapshot(restarted, 10, [1, 0]))
+        self.assertTrue(snapshot(restarted, 11, [2, 0]))
+        self.assertEqual([row[1] for row in restarted.db.event_feed(match_id, 0, 10)], [1001, 1002])
+        self.assertTrue(snapshot(restarted, 32, [13, 12], finished=True))
+        self.assertEqual(restarted.db.match(match_id)["status"], "live")
+        self.assertTrue(snapshot(restarted, 37, [16, 14], finished=True))
+        self.assertEqual(restarted.db.match(match_id)["status"], "finished")
+
+    async def test_cstv_map_change_recovers_terminal_score_only(self):
+        match_id = "o-map-change"
+        async with self.api_client() as client:
+            entry = {"slug": "map-change", "tournament": "Test Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "2", "best_of": 3, "starts_at": iso(self.stamp - 60)}
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+        def snapshot(map_name, scores):
+            apply_cstv(self.bot, [self.bot.db.match(match_id)], {
+                "map": map_name, "teams": ["Northstar", "Redline"], "scores": scores,
+            })
+        snapshot("de_mirage", [12, 8])
+        snapshot("de_ancient", [0, 0])
+        self.assertFalse(self.bot.db.round_state(match_id + ":1").get("finished"))
+        self.assertFalse(self.bot.db.round_state(match_id + ":2"))
+        snapshot("de_mirage", [13, 8])
+        snapshot("de_ancient", [0, 0])
+        self.assertTrue(self.bot.db.round_state(match_id + ":1")["finished"])
+        self.assertEqual(self.bot.db.round_state(match_id + ":2")["name"], "Ancient")
+        self.assertEqual(self.bot.db.match(match_id)["scores"], [1, 0])
+
     async def test_cct_calendar_preserves_date_ranges_in_tournament_cards(self):
         rows = parse_cct("| Series 5 | invite | seed | 29 May – 6 Jun 2027 |\n"
                          "| Series 6 | invite | seed | 12 – 20 Jun 2027 |", "Europe")

@@ -23,7 +23,7 @@ GSI_STATUS_LABELS = {
     "score_went_backwards": "Игра передала более ранний счёт. Ожидаем обновление.",
     "awaiting_final_score": "Ожидаем подтверждение финального счёта карты.",
     "waiting_for_next_map": "Ожидаем следующую карту.",
-    "stale": "Давно не было данных от игрового клиента.",
+    "stale": "Данные потока устарели. Показан последний полученный счёт.",
 }
 
 
@@ -170,7 +170,7 @@ def ingest_broadcast(bot, match, map_name, scores, finished):
     record_scoreboard(bot, match, game_map, None, int(time()), None, source="OCR трансляции")
 
 
-def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, source="CS2 GSI"):
+def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, source="CS2 GSI", checkpoint=None):
     gsi = match.get("gsi", {})
     if match["status"] == "live" and gsi.get("source", source) != source:
         return
@@ -183,7 +183,22 @@ def record_scoreboard(bot, match, game_map, round_data, stamp, packet_time, *, s
                 or gsi.get("source") != source):
             match["gsi"] = {"status": status, "received_at": stamp,
                             "packet_time": packet_time or prior_packet_time, "source": source}
+            if gsi.get("source") == source and gsi.get("checkpoint"):
+                match["gsi"]["checkpoint"] = gsi["checkpoint"]
+        if status in ("receiving", "waiting_for_next_map", "finished") and checkpoint:
+            if match.get("gsi", {}) is gsi:
+                match["gsi"] = dict(gsi)
+            match["gsi"]["checkpoint"] = checkpoint
+        if match != original:
             bot.db.save_match(match)
+
+
+def cstv_final_score(scores):
+    loser, winner = sorted(scores)
+    if winner == 13:
+        return loser <= 11
+    overtime_start = winner - 4
+    return overtime_start >= 12 and (overtime_start - 12) % 3 == 0 and overtime_start <= loser <= overtime_start + 2
 
 
 def apply_game_state(bot, match, game_map, round_data, stamp, source):
@@ -212,19 +227,32 @@ def apply_game_state(bot, match, game_map, round_data, stamp, source):
         return "waiting_for_map"
     for game in match["games"]:
         state = bot.db.round_state(game["id"])
-        if not state.get("finished"):
+        same_map = normalized(state.get("name") or map_name) == normalized(map_name)
+        if state.get("finished"):
+            if same_map:
+                return "waiting_for_next_map"
+            continue
+        if same_map:
             break
-        if normalized(state.get("name") or "") == normalized(map_name):
-            return "waiting_for_next_map"
+        previous_score = state.get("scores")
+        if (source not in ("PGL CSTV", "CSTV") or sum(scores) > 3 or not previous_score
+                or not cstv_final_score(previous_score)):
+            return "unexpected_map"
+        # A new map confirms the end of the previous one when its last score was already terminal.
+        state.update(finished=True, winner=int(previous_score[1] > previous_score[0]))
+        bot.db.save_round_state(game["id"], state)
+        update_series(bot, match, stamp)
+        if match["status"] == "finished":
+            return "finished"
     else:
         return "finished"
-    if normalized(state.get("name") or map_name) != normalized(map_name):
-        return "unexpected_map"
     last = state.get("scores", [0, 0])
     delta = [new - prior for new, prior in zip(scores, last)]
     if min(delta) < 0:
         return "score_went_backwards"
     finished = phase == "gameover" and max(scores) >= 13 and scores[0] != scores[1]
+    if finished and source in ("PGL CSTV", "CSTV"):
+        finished = cstv_final_score(scores)
     status = "awaiting_final_score" if phase == "gameover" and not finished else "receiving"
     if state and scores == last and not finished:
         return status

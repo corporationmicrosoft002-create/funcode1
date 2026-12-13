@@ -917,7 +917,10 @@ class Bot:
         date, begin, end = day_window(today, zone, 0)
         if local_time(today, zone).hour < self.digest_hour or last_sent == str(date):
             return
-        if not self.db.get_meta("panda_sync") and not self.db.get_meta("gg_sync"):
+        if self.own_source_only:
+            if not self.db.matches(begin, end):
+                return
+        elif not self.db.get_meta("panda_sync") and not self.db.get_meta("gg_sync"):
             return
         text, rows = self.agenda(zone, navigation=not public)
         delivered = await self.deliver(chat, "digest:" + str(date), text, rows)
