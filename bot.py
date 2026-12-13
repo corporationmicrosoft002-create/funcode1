@@ -17,12 +17,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from uvicorn import Config, Server
 
 from api import create_app
-from catalog import button, catalog, find_named, match_line, page_items, tier_buttons, tier_matches, tournament_card
+from catalog import (button, catalog, find_named, match_line, page_items, tier_buttons, tier_matches,
+                     tournament_card, tournament_order)
 from cstv import Cstv
 from feeds import ApiError, Feeds, HttpClient, normalized, panda_game, parse_panda, parse_tournament, teams_key
 from live import Live, cito_match
 from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
-from own_source import GSI_STATUS_LABELS, OwnMatch, connection_status, register_match
+from official_calendar import CCT_CALENDARS, CCT_RAW, parse_cct, static_calendar
+from own_source import GSI_STATUS_LABELS, OwnMatch, approved_cstv, connection_status, register_match
 from storage import Database, WorkerAlreadyRunning
 
 
@@ -126,7 +128,11 @@ class Bot:
         self.stages = json.loads(self.db.get_meta("tournament_catalog") or "[]")
         self.ranks = json.loads(self.db.get_meta("valve_ranks") or "{}")
         if self.own_source_only:
-            self.stages, self.ranks = [], {}
+            self.official_stages = static_calendar()
+            self.cct_stages = json.loads(self.db.get_meta("cct_calendar") or "{}")
+            self.stages, self.ranks = self.official_stages + [
+                item for rows in self.cct_stages.values() for item in rows
+            ], {}
         self.webhook_ready = False
         self.webhook_lock = asyncio.Lock()
 
@@ -139,13 +145,35 @@ class Bot:
         added = 0
         for raw in json.loads(source.read_text(encoding="utf-8")):
             entry = OwnMatch.model_validate(raw)
-            if entry.starts_at.timestamp() >= cutoff and self.db.match("o-" + entry.slug) is None:
+            if entry.starts_at.timestamp() < cutoff:
+                continue
+            existing = self.db.match("o-" + entry.slug)
+            if existing is None:
                 register_match(self, entry)
                 added += 1
+            elif not existing.get("cstv_url") and (relay := approved_cstv(entry.cstv_url)):
+                self.db.save_match({**existing, "cstv_url": relay})
         LOG.info("Официальные карточки · добавлено %d.", added)
 
     def catalogs(self):
         return catalog(self.stages, self.matches(8, past=7))
+
+    async def official_calendar_cycle(self):
+        for region, filename in CCT_CALENDARS.items():
+            key = "cct_calendar_sync:" + region
+            if now() - int(self.db.get_meta(key) or 0) < 21600:
+                continue
+            try:
+                page = await self.feeds.session.text("CCT", CCT_RAW + filename)
+                self.cct_stages[region] = parse_cct(page, region)
+            except (ApiError, KeyError, ValueError) as exc:
+                LOG.info("Календарь CCT %s · %s.", region, type(exc).__name__)
+                continue
+            self.db.set_meta("cct_calendar", json.dumps(self.cct_stages))
+            self.db.set_meta(key, now())
+        self.stages = self.official_stages + [item for rows in self.cct_stages.values() for item in rows]
+        LOG.info("Официальный календарь · %d турниров (%d CCT).",
+                 len(self.stages), sum(map(len, self.cct_stages.values())))
 
     async def catalog_cycle(self):
         stamp = now()
@@ -514,10 +542,7 @@ class Bot:
         if query and len(items) == 1:
             await self.tg.send(chat, *tournament_card(items[0], zone))
             return
-        items.sort(key=lambda item: (
-            bool(item["ends"] and item["ends"] < stamp), item["tier"],
-            -item["starts"] if item["ends"] and item["ends"] < stamp else item["starts"], item["event"],
-        ))
+        items.sort(key=lambda item: tournament_order(item, stamp))
         visible, nav = page_items(items, page, f"tournaments:{tier}")
         rows = [tier_buttons("tournaments", tier)] if not query else []
         rows.extend([button(f'Tier {item["tier"]} · {item["event"]}'[:60], "tour:" + item["id"])]
@@ -839,7 +864,8 @@ class Bot:
         elif command == "/sources":
             if self.own_source_only:
                 await self.tg.send(chat, "📊 <b>Источники</b>\nСвоя база матчей · расписание\n"
-                                         "PGL CSTV · счёт и раунды Singapore Major\n"
+                                         "Календари организаторов · турниры Tier 1 и Tier 2\n"
+                                         "CSTV организаторов · счёт и раунды для подключённых матчей\n"
                                          "OCR официальных трансляций · данные с табло при подключённом потоке.")
             else:
                 await self.tg.send(chat, '📊 <b>Источники</b>\n'
@@ -1147,9 +1173,13 @@ class Bot:
             self.webhook_ready = True
             LOG.info("Вебхук Telegram подключён.")
         jobs = [(self.dispatch, 3), (self.cleanup, 86400)]
-        if self.own_source_only and os.getenv("CS2_CSTV_ENABLED") == "1":
-            jobs.append((Cstv(self).cycle, 25))
-        elif not self.own_source_only:
+        cstv = None
+        if self.own_source_only:
+            jobs.append((self.official_calendar_cycle, 1800))
+            if os.getenv("CS2_CSTV_ENABLED") == "1":
+                cstv = Cstv(self)
+                jobs.append((cstv.cycle, 25))
+        else:
             jobs.extend(((self.fixture_cycle, 15), (self.catalog_cycle, 300), (self.live_cycle, 5)))
         tasks = [asyncio.create_task(self.background(job, delay)) for job, delay in jobs]
         try:
@@ -1163,6 +1193,8 @@ class Bot:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if cstv:
+                await cstv.close()
 
 
 def load_env():

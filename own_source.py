@@ -1,7 +1,9 @@
 from hashlib import sha256
 from hmac import compare_digest, digest
+import os
 from time import time
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, Field, HttpUrl
@@ -43,11 +45,24 @@ class OwnMatch(BaseModel):
     stage: str = Field(default="", max_length=100)
     stream: HttpUrl | None = None
     official_page: HttpUrl | None = None
+    cstv_url: HttpUrl | None = None
     results: list[OwnMapResult] = Field(default_factory=list, max_length=5)
 
 
 def identity(value, prefix):
     return prefix + sha256(normalized(value).encode()).hexdigest()[:16]
+
+
+def approved_cstv(url):
+    if not url:
+        return None
+    allowed = os.getenv("CS2_CSTV_HOSTS", "cstv.fragnet.net")
+    hosts = {host.strip().lower() for host in allowed.split(",")}
+    parsed = urlsplit(str(url))
+    if (parsed.scheme == "https" and parsed.hostname in hosts and parsed.port in (None, 443)
+            and parsed.path.strip("/") and not (parsed.username or parsed.password or parsed.query or parsed.fragment)):
+        return str(url).rstrip("/")
+    return None
 
 
 def register_match(bot, entry):
@@ -60,6 +75,9 @@ def register_match(bot, entry):
         raise HTTPException(409, "Match already exists")
     if any(url and url.scheme != "https" for url in (entry.stream, entry.official_page)):
         raise HTTPException(422, "Match links must use HTTPS")
+    cstv_url = approved_cstv(entry.cstv_url)
+    if entry.cstv_url and not cstv_url:
+        raise HTTPException(422, "CSTV host is not configured")
     if len(entry.results) > entry.best_of:
         raise HTTPException(422, "Too many maps for this series")
     series = [0, 0]
@@ -78,6 +96,7 @@ def register_match(bot, entry):
         "tournament": identity(entry.tournament, "oe"), "tier": entry.tier, "bo": entry.best_of,
         "status": "finished" if entry.results else "scheduled", "scores": series if entry.results else None,
         "winner": None, "stream": str(entry.stream) if entry.stream else None,
+        "cstv_url": cstv_url,
         "provider_updated": int(time()),
         "sources": {"Организатор": str(entry.official_page)} if entry.official_page else {},
         "games": [{"id": f"{match_id}:{number}", "number": number, "name": "",
@@ -224,7 +243,7 @@ def apply_game_state(bot, match, game_map, round_data, stamp, source):
             bomb = round_data.get("bomb")
             if not reason and points == scores[winner] and round_data.get("phase") == "over":
                 reason = bomb if bomb in ("defused", "exploded") else ""
-            if (source == "PGL CSTV" and points == scores[winner]
+            if (source in ("PGL CSTV", "CSTV") and points == scores[winner]
                     and round_data.get("source_winner") == (3, 2)[side_indices.index(winner)]):
                 reported = round_data.get("source_reason")
                 if reported in ("defused", "exploded", "eliminated", "timeout"):

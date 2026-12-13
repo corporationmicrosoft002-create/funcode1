@@ -7,19 +7,19 @@ from tempfile import gettempdir
 from time import time
 
 from feeds import normalized
-from own_source import record_scoreboard
+from own_source import approved_cstv, record_scoreboard
 
 
 LOG = logging.getLogger("cs2.cstv")
-SOURCE = "PGL CSTV"
 READER = Path(__file__).with_name("cstv_reader.mjs")
-RELAY = "https://cstv.fragnet.net/a"
-ALIASES = {"g2esports": "g2", "natusvincere": "navi", "furiaesports": "furia", "1win": "theone"}
-MATCH_IDS = {"o-pgl-singapore-third", "o-pgl-singapore-final"}
+ALIASES = {"g2esports": "g2", "natusvincere": "navi", "furiaesports": "furia"}
+MAX_RELAYS = 2
 
 
-def team_key(label):
+def team_key(label, match):
     key = normalized(label)
+    if key == "1win" and match["event"] == "PGL Major Singapore 2026":
+        return "theone"
     return ALIASES.get(key, key)
 
 
@@ -31,25 +31,25 @@ def apply_cstv(bot, candidates, snapshot):
             or not all(type(score) is int and 0 <= score <= 100 for score in scores)
             or not isinstance(map_name, str) or not map_name.startswith("de_")):
         return False
-    observed = [team_key(team) for team in teams]
-    if len(set(observed)) != 2:
-        return False
-    matches = [match for match in candidates if set(observed) == {
-        team_key(team["name"]) for team in match["teams"]
+    matches = [match for match in candidates if len({team_key(team, match) for team in teams}) == 2
+               and {team_key(team, match) for team in teams} == {
+        team_key(team["name"], match) for team in match["teams"]
     }]
     if len(matches) != 1:
         return False
     match = matches[0]
-    if match["status"] == "live" and match.get("gsi", {}).get("source") not in (None, SOURCE):
+    source = "PGL CSTV" if match["event"].startswith("PGL ") else "CSTV"
+    if match["status"] == "live" and match.get("gsi", {}).get("source") not in (None, source):
         return False
-    sides = {team_key(team["name"]): team["name"] for team in match["teams"]}
+    observed = [team_key(team, match) for team in teams]
+    sides = {team_key(team["name"], match): team["name"] for team in match["teams"]}
     round_data = {"source_winner": snapshot.get("winner"), "source_reason": snapshot.get("reason")}
     game_map = {
         "name": map_name, "phase": "gameover" if snapshot.get("finished") is True else "live",
         "team_t": {"name": sides[observed[0]], "score": scores[0]},
         "team_ct": {"name": sides[observed[1]], "score": scores[1]},
     }
-    record_scoreboard(bot, match, game_map, round_data, int(time()), None, source=SOURCE)
+    record_scoreboard(bot, match, game_map, round_data, int(time()), None, source=source)
     return True
 
 
@@ -58,15 +58,32 @@ class Cstv:
         self.bot = bot
         self.folder = Path(gettempdir()) / "cs2-matches-cstv"
         self.ready = False
+        self.tasks = {}
 
     def candidates(self):
         stamp = int(time())
-        return [match for match_id in MATCH_IDS if (match := self.bot.db.match(match_id))
-                and match["status"] in ("scheduled", "live")
-                and match["starts"] - 180 <= stamp <= match["starts"] + 7 * 3600]
+        groups = {}
+        matches = self.bot.db.matches(stamp - 7 * 3600, stamp + 181)
+        for match in sorted(matches, key=lambda row: (row["status"] != "live", row["starts"], row["id"])):
+            if match["status"] in ("scheduled", "live") and (relay := approved_cstv(match.get("cstv_url"))):
+                groups.setdefault(relay, []).append(match)
+        return groups
 
     async def cycle(self):
-        if not self.candidates():
+        candidates = self.candidates()
+        retired = []
+        for relay, task in list(self.tasks.items()):
+            if relay not in candidates or task.done():
+                task.cancel()
+                retired.append(task)
+                del self.tasks[relay]
+        if retired:
+            for result in await asyncio.gather(*retired, return_exceptions=True):
+                if isinstance(result, Exception):
+                    LOG.info("Поток CSTV прервался · %s.", type(result).__name__)
+        slots = MAX_RELAYS - len(self.tasks)
+        pending = [relay for relay in candidates if relay not in self.tasks][:slots]
+        if not pending:
             return
         import nodejs_wheel
 
@@ -90,13 +107,17 @@ class Cstv:
                     await setup.wait()
             (self.folder / READER.name).write_bytes(READER.read_bytes())
             self.ready = True
+        for relay in pending:
+            self.tasks[relay] = asyncio.create_task(self.read(node, relay))
+
+    async def read(self, node, relay):
         parser = await asyncio.create_subprocess_exec(
-            str(node), "--max-old-space-size=160", str(self.folder / READER.name), RELAY,
+            str(node), "--max-old-space-size=140", str(self.folder / READER.name), relay,
             stdout=asyncio.subprocess.PIPE,
         )
         announced = set()
         try:
-            while candidates := self.candidates():
+            while candidates := self.candidates().get(relay):
                 line = await asyncio.wait_for(parser.stdout.readline(), timeout=45)
                 if not line:
                     break
@@ -108,5 +129,14 @@ class Cstv:
                         announced.add(key)
         finally:
             if parser.returncode is None:
-                parser.kill()
+                try:
+                    parser.kill()
+                except ProcessLookupError:
+                    pass
             await parser.communicate()
+
+    async def close(self):
+        for task in self.tasks.values():
+            task.cancel()
+        await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+        self.tasks.clear()

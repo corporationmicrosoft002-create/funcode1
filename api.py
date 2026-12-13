@@ -10,12 +10,13 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, HttpUrl, StrictBool
 from starlette.requests import ClientDisconnect
 
-from catalog import tier_matches
+from catalog import tier_matches, tournament_order
 from feeds import normalized
-from own_source import (OwnMatch, authenticate_gsi, broadcast_token, client_token, connection_status, gsi_config,
+from own_source import (OwnMatch, approved_cstv, authenticate_gsi, broadcast_token, client_token,
+                        connection_status, gsi_config,
                         ingest_broadcast, ingest_gsi, match_token, register_match)
 
 
@@ -28,6 +29,10 @@ ClientId = Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9-]{0,35}$")]
 
 class ClientBinding(BaseModel):
     match_id: str | None = None
+
+
+class RelayBinding(BaseModel):
+    url: HttpUrl
 
 
 class BroadcastScore(BaseModel):
@@ -46,6 +51,7 @@ def match_card(bot, match):
         "id": match["id"], "teams": match["teams"], "tournament_id": match.get("tournament") or match["id"],
         "tournament": match["event"], "tier": match.get("tier"), "best_of": match["bo"],
         "stage": match.get("stage"), "stream": match.get("stream"), "sources": match.get("sources", {}),
+        "cstv_configured": bool(match.get("cstv_url")),
         "status": match["status"], "starts_at": utc(match["starts"]), "ends_at": utc(match.get("ends")),
         "scores": bot.live.series_score(match), "winner_team_id": match.get("winner"),
         "updated_at": utc(match.get("provider_updated") or match.get("updated")),
@@ -184,11 +190,15 @@ def create_app(get_bot, webhook_secret, api_key, public_url=""):
     @app.get("/v1/tournaments")
     async def tournaments(tier: Tier = "all", bot=Depends(data)):
         records, _ = bot.catalogs()
+        stamp = int(time())
         return {"items": [{
             "id": event["id"], "name": event["event"], "tier": event["tier"],
             "starts_at": utc(event["starts"]), "ends_at": utc(event["ends"]),
+            "starts_on": event.get("starts_on"), "ends_on": event.get("ends_on"),
+            "official_url": event.get("official_url"),
+            "cstv_configured": any(match.get("cstv_url") for match in event["matches"]),
             "teams": sorted(event["teams"].values(), key=lambda team: team["name"].casefold()),
-        } for event in sorted(records.values(), key=lambda event: (-event["starts"], event["id"]))
+        } for event in sorted(records.values(), key=lambda event: tournament_order(event, stamp))
             if tier_matches(event, tier)]}
 
     @app.get("/v1/teams/{team_id}/map-stats")
@@ -244,6 +254,18 @@ def create_app(get_bot, webhook_secret, api_key, public_url=""):
     @app.post("/v1/own/matches", status_code=201)
     async def add_match(entry: OwnMatch, bot=Depends(data)):
         return match_card(bot, register_match(bot, entry))
+
+    @app.put("/v1/own/matches/{match_id}/cstv")
+    async def set_cstv(match_id: str, binding: RelayBinding, bot=Depends(data)):
+        match = find_own_match(bot, match_id)
+        if match["status"] not in ("scheduled", "live"):
+            raise HTTPException(409, "Match is closed")
+        relay = approved_cstv(binding.url)
+        if not relay:
+            raise HTTPException(422, "CSTV host is not configured")
+        match["cstv_url"] = relay
+        bot.db.save_match(match)
+        return match_card(bot, match)
 
     @app.get("/v1/own/matches/{match_id}/broadcast/config")
     async def broadcast_config(match_id: str, response: Response, bot=Depends(data)):

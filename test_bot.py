@@ -10,11 +10,12 @@ from httpx import ASGITransport, AsyncClient
 from api import create_app
 from bot import Bot, COMMANDS, iso
 from broadcast_ocr import ConfirmedReading, HEIGHT, Layout, Score, WIDTH
-from cstv import apply_cstv
+from cstv import Cstv, apply_cstv
 from feeds import ApiError, Feeds, parse_panda, parse_tournament
 from messages import map_win_rates
 from live import cito_match
 from messages import day_window
+from official_calendar import parse_cct
 
 
 class CaptureTelegram:
@@ -424,7 +425,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cstv_validates_teams_and_scores_across_a_side_swap(self):
         async with self.api_client() as client:
-            entry = {"slug": "cstv-test", "tournament": "Test Cup", "teams": ["G2 Esports", "The One"],
+            entry = {"slug": "cstv-test", "tournament": "PGL Major Singapore 2026", "teams": ["G2 Esports", "The One"],
                      "tier": "1", "best_of": 1, "starts_at": iso(self.stamp - 60)}
             self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
             match_id = "o-cstv-test"
@@ -446,6 +447,32 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item["type"] for item in events], ["round_finished", "series_finished"])
             self.assertEqual(events[0]["source"], "PGL CSTV")
             self.assertEqual(events[0]["win_reason"], "defused")
+
+    async def test_new_tournament_can_use_its_own_approved_cstv_relay(self):
+        async with self.api_client() as client:
+            entry = {"slug": "other-feed", "tournament": "Another Cup", "teams": ["Northstar", "Redline"],
+                     "tier": "2", "best_of": 1, "starts_at": iso(self.stamp)}
+            root = "/v1/own/matches"
+            await client.post(root, json=entry)
+            path = root + "/o-other-feed/cstv"
+            self.assertEqual((await client.put(path, json={"url": "https://example.org/live"})).status_code, 422)
+            result = await client.put(path, json={"url": "https://cstv.fragnet.net/b"})
+            self.assertTrue(result.json()["cstv_configured"])
+            groups = Cstv(self.bot).candidates()
+            self.assertEqual([match["id"] for match in groups["https://cstv.fragnet.net/b"]], ["o-other-feed"])
+
+    async def test_cct_calendar_preserves_date_ranges_in_tournament_cards(self):
+        rows = parse_cct("| Series 5 | invite | seed | 29 May – 6 Jun 2027 |\n"
+                         "| Series 6 | invite | seed | 12 – 20 Jun 2027 |", "Europe")
+        self.bot.stages = rows
+        async with self.api_client() as client:
+            result = (await client.get("/v1/tournaments?tier=2")).json()["items"]
+            self.assertEqual([(row["starts_on"], row["ends_on"]) for row in result],
+                             [("2027-05-29", "2027-06-06"), ("2027-06-12", "2027-06-20")])
+        await self.bot.list_tournaments("1", "America/Los_Angeles", query="CCT 2027 Europe Series 5")
+        text, buttons = self.bot.tg.messages[-1][1:]
+        self.assertIn("29.05.2027", text)
+        self.assertTrue(buttons[0][0]["url"].startswith("https://github.com/CCT-CS2/"))
 
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()

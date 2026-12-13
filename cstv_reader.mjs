@@ -1,7 +1,8 @@
 import { createDefaultFetcher, DemoReader, EntityMode } from "cs2parser";
 
 const relay = process.argv[2];
-if (relay !== "https://cstv.fragnet.net/a" && relay !== "https://cstv.fragnet.net/b") {
+const relayUrl = new URL(relay);
+if (relayUrl.protocol !== "https:" || relayUrl.username || relayUrl.password || relayUrl.search || relayUrl.hash) {
     throw new Error("Unexpected CSTV relay");
 }
 
@@ -52,11 +53,14 @@ function requestSignal(signal) {
         : AbortSignal.timeout(12_000);
 }
 
-const relayFetcher = createDefaultFetcher(relay, { headers: { "User-Agent": "CS2 Matches scoreboard" } });
+const relayFetcher = createDefaultFetcher(relay, {
+    headers: { "User-Agent": "CS2 Matches scoreboard" },
+    redirect: "error",
+});
 const fetcher = {
     async json(path, signal) {
         const payload = await relayFetcher.json(path, requestSignal(signal));
-        if (typeof payload.rcvage !== "number" || payload.rcvage > 60) {
+        if (typeof payload.rcvage === "number" && payload.rcvage > 60) {
             throw new Error("Relay inactive");
         }
         return payload;

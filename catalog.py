@@ -1,4 +1,5 @@
 from html import escape
+from datetime import date
 
 from feeds import normalized
 from messages import local_time, status_line, title, versus
@@ -10,6 +11,11 @@ def button(text, action):
 
 def tier_matches(row, tier):
     return row.get("tier") in ("1", "2") if tier == "all" else row.get("tier") == tier
+
+
+def tournament_order(row, stamp):
+    past = bool(row["ends"] and row["ends"] < stamp)
+    return past, -row["starts"] if past else row["starts"], row["tier"], row["event"]
 
 
 def tier_buttons(prefix, selected):
@@ -39,6 +45,9 @@ def catalog(stages, matches):
         record["starts"] = min(dates, default=0)
         record["ends"] = max(record["ends"], item["ends"])
         record["teams"].update((team["id"], team) for team in item["teams"])
+        for key in ("starts_on", "ends_on", "official_url"):
+            if item.get(key):
+                record[key] = item[key]
     for match in matches:
         if not tier_matches(match, "all"):
             continue
@@ -71,7 +80,10 @@ def match_line(match, zone):
 
 def tournament_card(record, zone):
     lines = [f'🏆 <b>{escape(record["event"])}</b> · Tier {record["tier"]}']
-    dates = [local_time(record[key], zone).strftime("%d.%m.%Y") for key in ("starts", "ends") if record[key]]
+    if record.get("starts_on"):
+        dates = [date.fromisoformat(record[key]).strftime("%d.%m.%Y") for key in ("starts_on", "ends_on")]
+    else:
+        dates = [local_time(record[key], zone).strftime("%d.%m.%Y") for key in ("starts", "ends") if record[key]]
     if dates:
         lines.append(" — ".join(dict.fromkeys(dates)))
     teams = sorted((team["name"] for team in record["teams"].values()), key=str.casefold)
@@ -80,6 +92,10 @@ def tournament_card(record, zone):
     if len(teams) > 20:
         lines.append(f"Всего команд: {len(teams)}. Полный список по кнопке ниже.")
     rows = [[button("👥 Все участники", f'participants:{record["id"]}:0')]] if teams else []
+    if record.get("official_url"):
+        rows.append([{"text": "Сайт организатора", "url": record["official_url"]}])
+    if not record["matches"] and record.get("official_url"):
+        lines.append("Расписание отдельных матчей ещё не добавлено.")
     for heading, statuses, reverse in (
         ("Ближайшие матчи", ("scheduled", "live"), False),
         ("Последние результаты", ("finished",), True),
