@@ -18,6 +18,7 @@ from uvicorn import Config, Server
 
 from api import create_app
 from catalog import button, catalog, find_named, match_line, page_items, tier_buttons, tier_matches, tournament_card
+from cstv import Cstv
 from feeds import ApiError, Feeds, HttpClient, normalized, panda_game, parse_panda, parse_tournament, teams_key
 from live import Live, cito_match
 from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
@@ -838,7 +839,8 @@ class Bot:
         elif command == "/sources":
             if self.own_source_only:
                 await self.tg.send(chat, "📊 <b>Источники</b>\nСвоя база матчей · расписание\n"
-                                         "OCR официальных трансляций · счёт с табло.")
+                                         "PGL CSTV · счёт и раунды Singapore Major\n"
+                                         "OCR официальных трансляций · данные с табло при подключённом потоке.")
             else:
                 await self.tg.send(chat, '📊 <b>Источники</b>\n'
                                      '<a href="https://pandascore.co/">PandaScore</a> · матчи и турниры\n'
@@ -1145,7 +1147,9 @@ class Bot:
             self.webhook_ready = True
             LOG.info("Вебхук Telegram подключён.")
         jobs = [(self.dispatch, 3), (self.cleanup, 86400)]
-        if not self.own_source_only:
+        if self.own_source_only and os.getenv("CS2_CSTV_ENABLED") == "1":
+            jobs.append((Cstv(self).cycle, 25))
+        elif not self.own_source_only:
             jobs.extend(((self.fixture_cycle, 15), (self.catalog_cycle, 300), (self.live_cycle, 5)))
         tasks = [asyncio.create_task(self.background(job, delay)) for job, delay in jobs]
         try:

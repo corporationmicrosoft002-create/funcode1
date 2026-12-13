@@ -19,6 +19,8 @@ services:
         generateValue: true
       - key: CS2_OWN_SOURCE_ONLY
         value: "1"
+      - key: CS2_CSTV_ENABLED
+        value: "1"
 
 databases:
   - name: cs2-telegram-data

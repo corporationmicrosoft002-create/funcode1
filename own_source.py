@@ -224,6 +224,11 @@ def apply_game_state(bot, match, game_map, round_data, stamp, source):
             bomb = round_data.get("bomb")
             if not reason and points == scores[winner] and round_data.get("phase") == "over":
                 reason = bomb if bomb in ("defused", "exploded") else ""
+            if (source == "PGL CSTV" and points == scores[winner]
+                    and round_data.get("source_winner") == (3, 2)[side_indices.index(winner)]):
+                reported = round_data.get("source_reason")
+                if reported in ("defused", "exploded", "eliminated", "timeout"):
+                    reason = reported
             bot.live.round(match, game, state, number, round_score, winner, reason, happened=stamp,
                            source=source, recovered=max(delta) > 1)
     elif jump:

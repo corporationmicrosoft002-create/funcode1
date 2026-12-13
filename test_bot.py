@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from api import create_app
 from bot import Bot, COMMANDS, iso
 from broadcast_ocr import ConfirmedReading, HEIGHT, Layout, Score, WIDTH
+from cstv import apply_cstv
 from feeds import ApiError, Feeds, parse_panda, parse_tournament
 from messages import map_win_rates
 from live import cito_match
@@ -420,6 +421,31 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         matches = self.bot.db.matches(stamp - 2 * 86400, stamp + 86400)
         ids = [match["id"] for match in matches if match["id"].startswith("o-pgl-singapore-")]
         self.assertEqual(len(ids), 4)
+
+    async def test_cstv_validates_teams_and_scores_across_a_side_swap(self):
+        async with self.api_client() as client:
+            entry = {"slug": "cstv-test", "tournament": "Test Cup", "teams": ["G2 Esports", "The One"],
+                     "tier": "1", "best_of": 1, "starts_at": iso(self.stamp - 60)}
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+            match_id = "o-cstv-test"
+            def snapshot(teams, scores, **extra):
+                return apply_cstv(self.bot, [self.bot.db.match(match_id)],
+                                  {"teams": teams, "scores": scores, "map": "de_mirage", **extra})
+            self.assertFalse(snapshot(["NAVI", "G2"], [0, 0]))
+            self.assertTrue(snapshot(["1win", "G2"], [0, 0]))
+            self.assertTrue(snapshot(["1win", "G2"], [0, 1], winner=3, reason="defused"))
+            self.assertTrue(snapshot(["G2", "THE ONE"], [7, 6], finished=True))
+            match = self.bot.db.match(match_id)
+            self.assertEqual(match["status"], "live")
+            self.assertEqual(self.bot.live.map_states(match)[0]["scores"], [7, 6])
+            self.assertTrue(snapshot(["G2", "THE ONE"], [13, 8], finished=True))
+            match = self.bot.db.match(match_id)
+            self.assertEqual(match["status"], "finished")
+            self.assertEqual(match["scores"], [1, 0])
+            events = (await client.get(f"/v1/matches/{match_id}/events")).json()["items"]
+            self.assertEqual([item["type"] for item in events], ["round_finished", "series_finished"])
+            self.assertEqual(events[0]["source"], "PGL CSTV")
+            self.assertEqual(events[0]["win_reason"], "defused")
 
     async def test_valve_snapshot_when_github_api_is_rate_limited(self):
         session = type("Session", (), {})()
