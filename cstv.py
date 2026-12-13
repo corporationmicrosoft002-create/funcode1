@@ -50,6 +50,9 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
     if archive_at is not None and (type(archive_at) is not int or not stamp - 7200 <= archive_at < stamp - 60
                                   or snapshot.get("finished") is not True or not cstv_final_score(scores)):
         return False
+    finished = snapshot.get("finished") is True or (
+        cstv_final_score(scores) and snapshot.get("winner") == (2, 3)[int(scores[1] > scores[0])]
+    )
     if relay and isinstance(cursor, dict) and cursor.get("map") == map_name and all(
         type(cursor.get(key)) is int and cursor[key] >= 0 for key in ("fragment", "tick", "signup", "protocol")
     ):
@@ -67,18 +70,18 @@ def apply_cstv(bot, candidates, snapshot, relay=None):
             elif all(previous.get(key) == cursor[key] for key in ("map", "signup", "protocol")):
                 position = (cursor["tick"], cursor["fragment"])
                 saved = (previous["tick"], previous["fragment"])
-                final_at_same_tick = snapshot.get("finished") is True and not previous.get("finished")
+                final_at_same_tick = finished and not previous.get("finished")
                 if position < saved or position == saved and not final_at_same_tick:
                     return False
         checkpoint = {key: cursor[key] for key in ("map", "fragment", "tick", "signup", "protocol")}
-        checkpoint.update(relay=relay, seen_at=stamp, finished=snapshot.get("finished") is True)
+        checkpoint.update(relay=relay, seen_at=stamp, finished=finished)
     if archive_at is not None and not checkpoint:
         return False
     observed = [team_key(team, match) for team in teams]
     sides = {team_key(team["name"], match): team["name"] for team in match["teams"]}
     round_data = {"source_winner": snapshot.get("winner"), "source_reason": snapshot.get("reason")}
     game_map = {
-        "name": map_name, "phase": "gameover" if snapshot.get("finished") is True else "live",
+        "name": map_name, "phase": "gameover" if finished else "live",
         "team_t": {"name": sides[observed[0]], "score": scores[0]},
         "team_ct": {"name": sides[observed[1]], "score": scores[1]},
     }

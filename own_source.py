@@ -205,6 +205,47 @@ def cstv_final_score(scores):
     return overtime_start >= 12 and (overtime_start - 12) % 3 == 0 and overtime_start <= loser <= overtime_start + 2
 
 
+def map_identity(label):
+    return normalized(label.casefold().removeprefix("de_"))
+
+
+def reconcile_confirmed_maps(bot, match, teams, results, stamp):
+    if (match["starts"] > stamp or len(results) > len(match["games"])
+            or tuple(map(normalized, teams)) != tuple(normalized(team["name"]) for team in match["teams"])):
+        raise ValueError("Confirmed map results do not match the fixture")
+    known = set()
+    wins = [0, 0]
+    needed = match["bo"] // 2 + 1
+    games = [dict(game) for game in match["games"]]
+    for game, result in zip(games, results):
+        key = map_identity(result.name)
+        if not key or key in known or max(wins) >= needed or not cstv_final_score(result.scores):
+            raise ValueError("Invalid confirmed map result")
+        known.add(key)
+        winner = int(result.scores[1] > result.scores[0])
+        wins[winner] += 1
+        game.update(name=result.name, scores=list(result.scores), finished=True, confirmed=True,
+                    winner=match["teams"][winner]["id"])
+    if games == match["games"]:
+        return False
+    revised = {**match, "games": games, "provider_updated": stamp, "status": "live", "scores": None}
+    if map_identity(revised.get("gsi", {}).get("observation", {}).get("map", "")) in known:
+        revised["gsi"] = dict(revised["gsi"])
+        revised["gsi"].pop("observation", None)
+    results_so_far = bot.live.series_score(revised)
+    previous = match.get("scores")
+    if (match["status"] == "finished" and previous and max(previous) == needed
+            and all(final >= confirmed for final, confirmed in zip(previous, results_so_far))):
+        results_so_far = previous
+    finished = max(results_so_far) >= needed
+    revised.update(scores=results_so_far, status="finished" if finished else "live",
+                   ends=(match["ends"] or stamp) if finished else 0,
+                   winner=match["teams"][int(results_so_far[1] > results_so_far[0])]["id"] if finished else None)
+    with bot.db.atomic():
+        bot.db.save_match(revised)
+    return True
+
+
 def apply_game_state(bot, match, game_map, round_data, stamp, source):
     if not isinstance(game_map, dict):
         return "waiting_for_map"
@@ -229,8 +270,15 @@ def apply_game_state(bot, match, game_map, round_data, stamp, source):
     map_name = label.split("/")[-1].casefold().removeprefix("de_")[:100].replace("_", " ").strip().title()
     if not map_name:
         return "waiting_for_map"
+    known_maps = {map_identity(game["name"]) for game in match["games"] if game.get("confirmed")}
+    if map_identity(map_name) in known_maps:
+        return "waiting_for_next_map"
     for game in match["games"]:
+        if game.get("confirmed"):
+            continue
         state = bot.db.round_state(game["id"])
+        if map_identity(state.get("name") or "") in known_maps:
+            state = {}
         same_map = normalized(state.get("name") or map_name) == normalized(map_name)
         if state.get("finished"):
             if same_map:

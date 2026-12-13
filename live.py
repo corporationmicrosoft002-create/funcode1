@@ -5,6 +5,7 @@ import time
 
 from feeds import ApiError, SIDES, name, normalized, panda_game, score_for, teams_key, timestamp
 from messages import map_message, round_message, title, versus
+from own_source import map_identity
 
 
 LOG = logging.getLogger(__name__)
@@ -48,9 +49,14 @@ class Live:
             if not any(game["number"] == number for game in games.values()) and self.db.round_state(key):
                 games[key] = {"id": key, "number": number, "name": ""}
         result = []
+        known_maps = {map_identity(game["name"]) for game in games.values() if game.get("confirmed")}
         for game in sorted(games.values(), key=lambda item: item["number"]):
             rich = detailed.get(game["id"], {})
             state = self.db.round_state(game["id"])
+            state_map = map_identity(state.get("name") or "")
+            if ((state_map in known_maps and not game.get("confirmed"))
+                    or (game.get("confirmed") and state_map != map_identity(game["name"]))):
+                state = {}
             sources = (rich, game, state)
             completed = [source for source in sources if source.get("finished")]
             finished = bool(completed)
@@ -86,6 +92,11 @@ class Live:
             maps = self.map_states(match)
         won = [sum(game["finished"] and game["winner"] == side for game in maps) for side in (0, 1)]
         scores = match.get("scores")
+        if any(game.get("confirmed") for game in match["games"]):
+            if (match["status"] == "finished" and scores and max(scores) == match["bo"] // 2 + 1
+                    and all(score >= known for score, known in zip(scores, won))):
+                return scores
+            return won
         finished_scores = [game["series"] for game in maps if game.get("series")]
         limit = match["bo"] or 9
         candidates = [score for score in [scores, *finished_scores, won]
@@ -175,6 +186,11 @@ class Live:
             if game["number"] != number:
                 break
             state = self.db.round_state(game["id"])
+            if game.get("confirmed"):
+                winner = ids_for(match).index(game["winner"])
+                series[winner] += 1
+                finished.append({"name": game["name"], "scores": game["scores"], "winner": winner})
+                continue
             if not state.get("finished"):
                 break
             if state.get("gap") and not state.get("backfilled"):

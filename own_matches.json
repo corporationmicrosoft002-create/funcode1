@@ -21,7 +21,12 @@
     "starts_at": "2026-12-13T18:00:00+08:00",
     "stream": "https://www.twitch.tv/pgl",
     "cstv_url": "https://cstv.fragnet.net/a",
-    "official_page": "https://www.pglesports.com/cs2/pgl-major-singapore-2026/"
+    "official_page": "https://www.pglesports.com/cs2/pgl-major-singapore-2026/",
+    "confirmed_maps": [
+      {"name": "Dust2", "scores": [5, 13]},
+      {"name": "Ancient", "scores": [7, 13]},
+      {"name": "Inferno", "scores": [13, 8]}
+    ]
   },
   {
     "slug": "pgl-singapore-semi-navi",

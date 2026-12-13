@@ -18,7 +18,7 @@ from live import cito_match
 from messages import day_window
 from official_calendar import parse_cct, tournament
 from official_fixtures import OfficialFixtures, parse_blast, parse_pgl, parse_pgl_bracket, parse_public_schedule
-from own_source import OwnMatch
+from own_source import OwnMapResult, OwnMatch, reconcile_confirmed_maps
 
 
 class CaptureTelegram:
@@ -693,6 +693,36 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Ждём новые раунды", card)
         self.assertFalse(self.bot.db.round_state(match_id + ":2"))
         self.assertEqual(self.bot.db.event_feed(match_id, 0, 10), [])
+
+    async def test_confirmed_bo5_maps_correct_existing_score_and_continue_on_map_four(self):
+        match_id = "o-confirmed-maps"
+        entry = {"slug": "confirmed-maps", "tournament": "PGL Test", "teams": ["Natus Vincere", "FURIA"],
+                 "tier": "1", "best_of": 5, "starts_at": iso(self.stamp - 1800)}
+        async with self.api_client() as client:
+            self.assertEqual((await client.post("/v1/own/matches", json=entry)).status_code, 201)
+        match = self.bot.db.match(match_id)
+        match.update(status="live", scores=[1, 1])
+        self.bot.db.save_match(match)
+        self.bot.db.save_round_state(match_id + ":1", {"name": "Ancient", "scores": [7, 13], "winner": 1,
+                                                       "finished": True})
+        self.bot.db.save_round_state(match_id + ":2", {"name": "Inferno", "scores": [13, 8], "winner": 0,
+                                                       "finished": True})
+        results = [OwnMapResult(name=label, scores=scores) for label, scores in
+                   [("Dust2", [5, 13]), ("Ancient", [7, 13]), ("Inferno", [13, 8])]]
+        self.assertTrue(reconcile_confirmed_maps(self.bot, match, entry["teams"], results, self.stamp))
+        corrected = self.bot.db.match(match_id)
+        self.assertEqual((corrected["status"], corrected["scores"]), ("live", [1, 2]))
+        self.assertEqual([(game["name"], game["scores"]) for game in self.bot.live.map_states(corrected)[:3]],
+                         [("Dust2", [5, 13]), ("Ancient", [7, 13]), ("Inferno", [13, 8])])
+        self.assertFalse(reconcile_confirmed_maps(self.bot, corrected, entry["teams"], results, self.stamp))
+        self.assertEqual(self.bot.db.event_feed(match_id, 0, 10), [])
+        self.assertTrue(apply_cstv(self.bot, [corrected], {
+            "map": "de_cache", "teams": ["Natus Vincere", "FURIA"], "scores": [9, 13], "winner": 3,
+        }))
+        done = self.bot.db.match(match_id)
+        self.assertEqual((done["status"], done["scores"]), ("finished", [1, 3]))
+        [summary] = self.bot.db.event_feed(match_id, 0, 10)
+        self.assertEqual(summary[1], 4999)
 
     async def test_cstv_map_change_recovers_terminal_score_only(self):
         match_id = "o-map-change"

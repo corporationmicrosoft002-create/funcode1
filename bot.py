@@ -25,8 +25,8 @@ from live import Live, cito_match
 from messages import day_window, local_time, map_lines, map_win_rates, preview, status_line, title, versus
 from official_calendar import CCT_CALENDARS, CCT_RAW, parse_cct, static_calendar
 from official_fixtures import OfficialFixtures
-from own_source import (GSI_STATUS_LABELS, OwnMatch, approved_cstv, connection_status,
-                        fresh_cstv_observation, register_match)
+from own_source import (GSI_STATUS_LABELS, OwnMapResult, OwnMatch, approved_cstv, connection_status,
+                        fresh_cstv_observation, reconcile_confirmed_maps, register_match)
 from storage import Database, WorkerAlreadyRunning
 
 
@@ -151,10 +151,16 @@ class Bot:
                 continue
             existing = self.db.match("o-" + entry.slug)
             if existing is None:
-                register_match(self, entry)
+                existing = register_match(self, entry)
                 added += 1
             elif not existing.get("cstv_url") and (relay := approved_cstv(entry.cstv_url)):
-                self.db.save_match({**existing, "cstv_url": relay})
+                existing["cstv_url"] = relay
+                self.db.save_match(existing)
+            if raw.get("confirmed_maps") and entry.starts_at.timestamp() <= now():
+                maps = [OwnMapResult.model_validate(row) for row in raw["confirmed_maps"]]
+                if reconcile_confirmed_maps(self, existing, entry.teams, maps, now()):
+                    score = self.db.match(existing["id"])["scores"]
+                    LOG.info("Подтверждённые карты · %s · %d · счёт %s.", existing["id"], len(maps), versus(score))
         LOG.info("Официальные карточки · добавлено %d.", added)
 
     def catalogs(self):
@@ -351,7 +357,9 @@ class Bot:
                 recent = next((state for state in reversed(states) if state["live"]), None)
                 if observation:
                     label = escape(observation["map"].removeprefix("de_").replace("_", " ").title())
-                    score = f' · {label} {versus(observation["scores"])}' + score
+                    score = f' · {label} {versus(observation["scores"])}'
+                    if scores is not None:
+                        score += f" · подтверждено по картам {versus(scores)}"
                 elif recent:
                     score = f' · {escape(recent["name"] or "Карта")} {versus(recent["scores"])}' + score
             label = " · перенесён" if match["status"] == "postponed" else (
@@ -490,12 +498,13 @@ class Bot:
                 and await self.fetch_cito_maps(match, publish=False)):
             states = self.live.map_states(match, details)
         scores = self.live.series_score(match, states)
+        observation = fresh_cstv_observation(match, stamp_now)
         lines = [f"🗺 <b>{title(match)}</b>"]
         if match.get("stage"):
             lines.append(escape(match["stage"]))
         if scores is not None and match["status"] in ("live", "finished"):
-            lines.append(f"Счёт серии · <b>{versus(scores)}</b>")
-        observation = fresh_cstv_observation(match, stamp_now)
+            label = "Подтверждённые карты" if observation else "Счёт серии"
+            lines.append(f"{label} · <b>{versus(scores)}</b>")
         maps = map_lines(match, [state for state in states if not (observation and state["live"])],
                          include_planned=True)
         lines.extend(maps)
